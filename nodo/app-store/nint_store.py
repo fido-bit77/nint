@@ -1,4 +1,4 @@
-"""NINT para la Microsoft Store (Windows 10/11, 64 bits). Versión 0.1.9.
+"""NINT para la Microsoft Store (Windows 10/11, 64 bits). Versión 0.1.12.
 
 Dos modos del mismo programa, los dos sin consola:
   pythonw -m nint_store           ventana: estado del nodo, números, invitación, pausa y ajustes
@@ -30,6 +30,9 @@ por defecto, pero ahora la ventana lo avisa una vez a la vista, con un botón pa
 
 Novedades de la 0.1.9: modelo partido «por trozos» (nint_trozos.py en el paquete): al prestar memoria o dirigir,
 este equipo baja de Hugging Face solo las capas que le tocan, no el modelo entero. La ventana no cambia.
+Novedades de la 0.1.11 (la 0.1.10 no llegó a la tienda): sin la pregunta de prestar memoria (sigue en Ajustes),
+«Copia y traspaso» del nodo (nint_copia.py), hallazgos en vivo y rutas con espacios en nint_presta.
+Novedades de la 0.1.12: «Copiar diagnóstico» incluye el avance de la descarga del modelo (presta/descarga.json).
 """
 import datetime as dt
 import json
@@ -1083,6 +1086,38 @@ def lanzar_fondo():
             log(f"no se pudo arrancar el trabajo de fondo: {exc}")
 
 
+def resumen_descarga() -> str:
+    """Avance de la descarga del modelo (presta/descarga.json, lo escribe nint_presta como mucho cada 15 s).
+    Sin rutas ni IP: papel, modelo, bytes en disco frente al total, lo recibido (con repeticiones), velocidad,
+    reintentos y último error. «parada?» si dice «bajando» pero lleva más de 2 min sin escribirse."""
+    try:
+        d = json.loads((DATOS / "presta" / "descarga.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "sin descargas con esta versión"
+    except (OSError, ValueError) as exc:
+        return f"ilegible ({type(exc).__name__})"
+    if not isinstance(d, dict):
+        return "ilegible"
+    partes = [x for x in d.get("partes") or [] if isinstance(x, dict)]
+    tot = sum(int(x.get("total") or 0) for x in partes)
+    hay = sum(int(x.get("bytes") or 0) for x in partes)
+    edad = int(time.time() - float(d.get("hora") or 0))
+    estado = d.get("estado") or "?"
+    if estado == "bajando" and edad > 120:
+        estado += " (parada?)"
+    pct = f"{100 * hay / tot:.1f} %" if tot else "?"
+    err = d.get("error") or {}
+    return " · ".join([
+        f"{d.get('papel', '?')} {d.get('modelo', '?')}", estado,
+        f"{hay / 1024 ** 3:.2f}/{tot / 1024 ** 3:.2f} GB ({pct})",
+        f"recibido {int(d.get('recibidos') or 0) / 1024 ** 3:.2f} GB",
+        f"{d.get('mbps', '?')} MB/s", f"{int(d.get('segundos') or 0)} s", f"arranques {d.get('arranques', '?')}",
+        "partes " + ", ".join(f"{int(x.get('bytes') or 0) * 100 // max(1, int(x.get('total') or 0))} %"
+                              f" r{x.get('reintentos', 0)} c{x.get('de_cero', 0)}" for x in partes),
+        f"error {err.get('codigo')} hace {int(time.time() - float(err.get('hora') or 0))} s" if err else "sin error",
+        f"escrito hace {edad} s"])
+
+
 def diagnostico() -> str:
     """Texto para pegar en un mensaje cuando algo falla. Sin datos personales: solo el nodo y el equipo."""
     e = leer_estado()
@@ -1111,6 +1146,7 @@ def diagnostico() -> str:
         f"tarjeta gráfica {'activa (Vulkan)' if gpu_activa() else 'desactivada: ' + cola(GPU_OFF, 1)} · "
         f"trozo {RPC_EXE.exists()} · llama-server {LLAMA_EXE.exists()} · ssh {ssh_sistema() or 'NO: falta OpenSSH de Windows'}",
         "préstamo: " + cola(DATOS / "presta" / "estado.json", 1),
+        "descarga: " + resumen_descarga(),
         "firmante: " + json.dumps({**estado_firmante(), "ultimo": e.get("firmante_ultimo"), "ok": e.get("firmante_ok")}, ensure_ascii=False),
         "estado: " + json.dumps({k: v for k, v in e.items() if k != "clave"}, ensure_ascii=False),
         f"nodo: {e.get('clave', '?')[:16]}",
