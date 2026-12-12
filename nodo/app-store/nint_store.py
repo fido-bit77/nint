@@ -1,4 +1,4 @@
-"""NINT para la Microsoft Store (Windows 10/11, 64 bits). Versión 0.1.12.
+"""NINT para la Microsoft Store (Windows 10/11, 64 bits). Versión 0.1.13.
 
 Dos modos del mismo programa, los dos sin consola:
   pythonw -m nint_store           ventana: estado del nodo, números, invitación, pausa y ajustes
@@ -33,6 +33,8 @@ este equipo baja de Hugging Face solo las capas que le tocan, no el modelo enter
 Novedades de la 0.1.11 (la 0.1.10 no llegó a la tienda): sin la pregunta de prestar memoria (sigue en Ajustes),
 «Copia y traspaso» del nodo (nint_copia.py), hallazgos en vivo y rutas con espacios en nint_presta.
 Novedades de la 0.1.12: «Copiar diagnóstico» incluye el avance de la descarga del modelo (presta/descarga.json).
+Novedades de la 0.1.13: la vigía del préstamo va en su propio hilo (cada minuto, también durante el ciclo): si se
+corta una carga, prestar o dirigir vuelve a arrancar en 1-2 minutos.
 """
 import datetime as dt
 import json
@@ -756,6 +758,19 @@ def vigia_presta():
         pass
 
 
+def hilo_vigia():
+    """0.1.13: la vigía del préstamo en su propio hilo, cada minuto, también mientras dura un ciclo de auditoría.
+    Así, si se corta una carga (prestar o dirigir), nint_presta vigia la vuelve a arrancar en 1-2 minutos y no
+    al acabar el ciclo de 20 minutos."""
+    while True:
+        time.sleep(15)
+        try:
+            if not (solo_firmante() or PAUSA.exists() or pausa_por_bateria()):
+                vigia_presta()
+        except Exception as exc:
+            log(f"vigía del préstamo: {type(exc).__name__}: {exc}")
+
+
 def parar_presta():
     """Si este equipo está prestando memoria, se apaga ya (pausa, no prestar, solo firmante…)."""
     if (C / "nint_presta.py").exists() and CONF.exists():
@@ -1035,6 +1050,7 @@ def fondo():
     except Exception as exc:
         log(f"preparar con error: {type(exc).__name__}: {exc}")
     threading.Thread(target=hilo_firmante, daemon=True).start()
+    threading.Thread(target=hilo_vigia, daemon=True).start()
     if solo_firmante():
         log(f"equipo con {ram_total_gb():.1f} GB de memoria: modo solo firmante (sin modelo)")
     while True:
@@ -1065,8 +1081,6 @@ def fondo():
                 (DATA / "ya").unlink(missing_ok=True); break
             if leer_estado().get("fase") == "paused_battery" and not pausa_por_bateria():
                 break                                   # vuelve el cargador: seguir enseguida
-            if not (solo_firmante() or PAUSA.exists() or pausa_por_bateria()):
-                vigia_presta()
 
 
 def fondo_vivo() -> bool:
