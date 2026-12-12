@@ -29,6 +29,16 @@ las capas según la memoria que presta cada uno (-ts). Las preguntas de auditor�
 import argparse, base64, hashlib, json, os, platform, shutil, signal, socket, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
+if sys.platform == "win32":
+    # Nunca ventanas de consola en Windows. Este proceso corre sin consola (DETACHED), así que cada programa de
+    # consola que lanza (ggml-rpc-server, llama-server, ssh, python de la auditoría, tasklist...) abriría una
+    # ventana negra propia. CREATE_NO_WINDOW en TODOS los lanzamientos (también subprocess.run, que usa Popen).
+    class _PopenSinVentana(subprocess.Popen):
+        def __init__(self, *a, **k):
+            k["creationflags"] = (k.get("creationflags") or 0) | 0x08000000      # CREATE_NO_WINDOW
+            super().__init__(*a, **k)
+    subprocess.Popen = _PopenSinVentana
+
 AQUI = Path(__file__).resolve().parent
 sys.path.insert(0, str(AQUI))
 
