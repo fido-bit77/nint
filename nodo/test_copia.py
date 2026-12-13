@@ -112,6 +112,55 @@ class Archivo(unittest.TestCase):
         self.assertNotEqual(C.equipo(d), e1)
         self.assertEqual(json.loads(cfg.read_text())["nodo"], "servidor")
 
+    def test_volver_al_nodo_anterior(self):
+        a, b = clave(0), clave(1)
+        viejo = nodo(self.base, "a", a)
+        cfg = nodo(self.base, "kaylee", b)               # el equipo de otra persona, con su propio nodo
+        d = cfg.parent / "datos"
+        (d / "estado.json").write_text('{"de":"b"}')
+        archivo = self.base / "a.nint"
+        C.guardar(viejo, archivo, "mi contraseña")
+        self.assertEqual(C.anteriores(cfg), [])
+        C.recuperar(cfg, archivo, "mi contraseña", None)
+        self.assertEqual(C.actual(cfg), publica(a))
+        ant = C.anteriores(cfg)
+        self.assertEqual([x["clave"] for x in ant], [publica(b)])
+        r = C.volver(cfg, Path(ant[0]["archivo"]), None)  # mismo segundo: no debe pisar la llave apartada
+        self.assertEqual(r["clave"], publica(b))
+        self.assertEqual(C.actual(cfg), publica(b))
+        self.assertEqual(json.loads(cfg.read_text())["nodo"], publica(b)[:16])
+        self.assertEqual([x["clave"] for x in C.anteriores(cfg)], [publica(a)])   # A queda apartado, no borrado
+        self.assertEqual(len(list(d.glob("clave-anterior-*.pem"))), 1)
+        self.assertTrue(any((x / "estado.json").exists() for x in d.glob("antes-de-recuperar-*")))
+        with self.assertRaises(C.ErrorCopia):            # solo llaves apartadas de este mismo equipo
+            C.volver(cfg, viejo.parent / "datos" / "clave.pem", None)
+        otra = self.base / "clave-anterior-x.pem"; otra.write_bytes(pem(clave(2)))
+        with self.assertRaises(C.ErrorCopia):
+            C.volver(cfg, otra, None)
+        self.assertEqual(C.actual(cfg), publica(b))
+
+    def test_ya_tengo_un_nodo(self):
+        k = clave(0)
+        viejo = nodo(self.base, "viejo", k)
+        cfg = nodo(self.base, "nuevo")                    # equipo que nunca fue nodo: sin llave
+        d = cfg.parent / "datos"
+        self.assertFalse(C.esperando(d))
+        C.esperar_nodo(d)
+        self.assertTrue(C.esperando(d))
+        self.assertIsNone(C.actual(cfg))
+        archivo = self.base / "n.nint"
+        C.guardar(viejo, archivo, "mi contraseña")
+        C.recuperar(cfg, archivo, "mi contraseña", None)
+        self.assertFalse(C.esperando(d))
+        self.assertFalse((d / C.ESPERA).exists())
+        self.assertEqual(C.actual(cfg), publica(k))
+        self.assertEqual(list(d.glob("clave-anterior-*")), [])   # no había nodo provisional que apartar
+        self.assertEqual(json.loads(cfg.read_text())["nodo"], publica(k)[:16])
+        C.esperar_nodo(d)                                 # con llave ya no cuenta como espera
+        self.assertFalse(C.esperando(d))
+        C.esperar_nodo(d, False)
+        self.assertFalse((d / C.ESPERA).exists())
+
 
 class ConBuzon(unittest.TestCase):
     """Buzón de verdad en 127.0.0.1: traslado, registros de otro equipo y traspaso con código."""

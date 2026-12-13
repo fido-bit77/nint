@@ -128,7 +128,7 @@ TEXTOS = {
                        "memory, on low battery or when NINT is paused. You can turn it off here or anytime in Settings.",
         "lend_yes": "OK", "lend_no": "Turn off",
         "battery_note": "On battery, NINT pauses by itself below {p} %.",
-        "key": "Node public key", "version": "Version", "log": "Open log", "diag": "Copy diagnostics",
+        "key": "Node public key", "version": "Version", "log": "Open log", "diag": "Copy diagnostics", "account_web": "My node on nint.ch",
         "diag_done": "Diagnostics copied. Paste them in a message to the NINT team.",
         "footer": "Closing this window keeps your node working. Use Pause to stop it.",
         "err_engine": "The AI engine didn't start. Restart your {pc}; if it keeps happening, copy the diagnostics and send them to us.",
@@ -149,6 +149,8 @@ TEXTOS = {
         "val_ip": "Server IP address", "val_send": "Ask to be a validator", "val_leave": "Stop being a validator",
         "val_sent": "Request sent. It is decided with the next epochs.", "val_bad": "That server doesn't answer with a valid NINT key. Check the IP address.",
         "moved": "Running on another computer", "backup": "Backup and transfer…",
+        "waiting_node": "Waiting for your node",
+        "sub_waiting_node": "Bring it here from Details → Backup and transfer, with its backup or a code. Changed your mind? Close NINT, open it again and choose «Start a new node».",
         "sub_moved": "This node now runs on another computer, so this one no longer works for it. You can uninstall NINT here, or bring the node back with Details → Backup and transfer.",
         "lang": "ES",
     },
@@ -201,7 +203,7 @@ TEXTOS = {
                        "necesitas la memoria, con batería baja o con NINT en pausa. Puedes apagarlo aquí o cuando quieras en Ajustes.",
         "lend_yes": "Entendido", "lend_no": "Apagar",
         "battery_note": "Con batería, NINT se pausa solo por debajo del {p} %.",
-        "key": "Clave pública del nodo", "version": "Versión", "log": "Abrir registro", "diag": "Copiar diagnóstico",
+        "key": "Clave pública del nodo", "version": "Versión", "log": "Abrir registro", "diag": "Copiar diagnóstico", "account_web": "Mi nodo en nint.ch",
         "diag_done": "Diagnóstico copiado. Pégalo en un mensaje al equipo de NINT.",
         "footer": "Cerrar esta ventana no detiene el nodo. Usa Pausar para pararlo.",
         "err_engine": "El motor de IA no arrancó. Reinicia el {pc}; si sigue pasando, copia el diagnóstico y envíanoslo.",
@@ -222,6 +224,8 @@ TEXTOS = {
         "val_ip": "Dirección IP del servidor", "val_send": "Pedir ser validador", "val_leave": "Dejar de ser validador",
         "val_sent": "Petición enviada. Se decide en las próximas épocas.", "val_bad": "Ese servidor no responde con una clave de NINT válida. Revisa la dirección IP.",
         "moved": "Funciona en otro equipo", "backup": "Copia y traspaso…",
+        "waiting_node": "Esperando tu nodo",
+        "sub_waiting_node": "Tráelo desde Detalles → Copia y traspaso, con su copia o con un código. ¿Prefieres empezar uno nuevo? Cierra NINT, ábrelo otra vez y elige «Empezar un nodo nuevo».",
         "sub_moved": "Este nodo funciona ahora en otro equipo, así que este ya no trabaja para él. Puedes desinstalar NINT aquí, o volver a traer el nodo con Detalles → Copia y traspaso.",
         "lang": "EN",
     },
@@ -237,7 +241,8 @@ MESES = {"en": "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(),
 NEGRO, PANEL, BORDE = "#050507", "#111116", "#26262e"
 ORO, ORO_SUAVE, BLANCO, GRIS = "#e9d7a6", "#8a7d5c", "#f2f0ea", "#8d8c93"
 ROJO, VERDE = "#e0796b", "#9fd3a5"
-FASES = ("working", "waiting", "paused", "paused_battery", "starting", "downloading", "error", "signer_only", "moved")
+FASES = ("working", "waiting", "paused", "paused_battery", "starting", "downloading", "error", "signer_only", "moved",
+         "waiting_node")
 GIRA = ("working", "downloading", "starting", "preparing")
 
 
@@ -289,7 +294,7 @@ def ventana(P):
     r = tk.Tk()
     r.title("NINT")
     r.configure(bg=NEGRO)
-    r.geometry("720x800"); r.minsize(680, 760)
+    r.geometry("720x800")
     try:
         if P.ICONO:
             r.iconphoto(True, tk.PhotoImage(file=str(P.ICONO)))
@@ -299,6 +304,8 @@ def ventana(P):
     esc = 1.25 if mac else 1.0                          # en Mac los puntos de Tk salen más pequeños
     F = lambda tam, peso="normal": (fam, round(tam * esc), peso)     # noqa: E731
     st = {"angulo": 90.0, "copiado": 0.0, "aviso": "", "aviso_hasta": 0.0, "cuerpo": None}
+    import nint_pantalla                                # que la ventana quepa en pantallas pequeñas (0.7.2)
+    hoja = nint_pantalla.desplazable(tk, r, NEGRO)      # si no cabe, sale una barra para bajar
 
     def T(k: str) -> str:
         t = TEXTOS[P.ajustes()["idioma"]].get(k, TEXTOS["en"].get(k, k))
@@ -323,7 +330,7 @@ def ventana(P):
     def construir():
         if st["cuerpo"] is not None:
             st["cuerpo"].destroy()
-        cuerpo = tk.Frame(r, bg=NEGRO, padx=22, pady=18); cuerpo.pack(fill="both", expand=True)
+        cuerpo = tk.Frame(hoja, bg=NEGRO, padx=22, pady=18); cuerpo.pack(fill="both", expand=True)
         st["cuerpo"] = cuerpo
         w = st["w"] = {}
 
@@ -486,7 +493,8 @@ def ventana(P):
             extra(v, ui)
 
     def abrir_detalles():
-        v = tk.Toplevel(r, bg=NEGRO, padx=20, pady=16); v.title("NINT · " + T("details")); v.resizable(False, False)
+        top = tk.Toplevel(r, bg=NEGRO); top.title("NINT · " + T("details"))
+        v = nint_pantalla.desplazable(tk, top, NEGRO, padx=20, pady=16)
         e = P.leer_estado()
         for k, val in ((T("key"), e.get("clave") or "…"), (T("network"), T(e.get("alta") or "unknown")),
                        (T("version"), P.VERSION)):
@@ -496,7 +504,13 @@ def ventana(P):
         f = tk.Frame(v, bg=NEGRO); f.pack(anchor="w", pady=(12, 0))
         boton(f, T("log"), P.abrir_registro).pack(side="left")
         boton(f, T("diag"), copiar_diagnostico).pack(side="left", padx=(8, 0))
-        boton(f, T("backup"), lambda: abrir_copia(v), primario=True).pack(side="left", padx=(8, 0))
+        boton(f, T("backup"), lambda: abrir_copia(top), primario=True).pack(side="left", padx=(8, 0))
+        # Mi nodo en la web (saldo, invitados): como en la app de Windows. La clave va tras «#»: el navegador
+        # no la manda al servidor con la página, solo la usa la propia página.
+        clave_web = e.get("clave") or ""
+        if len(clave_web) == 64:
+            pag = "/es/mi-nodo" if P.ajustes()["idioma"] == "es" else "/my-node"
+            boton(f, T("account_web"), lambda: webbrowser.open(f"{P.URL}{pag}#{clave_web}")).pack(side="left", padx=(8, 0))
         fu = e.get("fundador") or {}
         if fu.get("orden"):
             etiqueta(v, T("founder"), 9, GRIS).pack(anchor="w", pady=(12, 0))
@@ -524,9 +538,9 @@ def ventana(P):
                 if not hueco.winfo_exists():
                     return
                 if "retiro" in admite and isinstance(propio, int) and propio > 0 and not (isinstance(da, dict) and da.get("falta_unint")):
-                    boton(hueco, T("wd_btn"), lambda: retirar(v, nint_txt(propio, idi))).pack(anchor="w", pady=(6, 0))
+                    boton(hueco, T("wd_btn"), lambda: retirar(top, nint_txt(propio, idi))).pack(anchor="w", pady=(6, 0))
                 if "validador" in admite:
-                    boton(hueco, T("val_btn"), lambda: abrir_validador(v)).pack(anchor="w", pady=(6, 0))
+                    boton(hueco, T("val_btn"), lambda: abrir_validador(top)).pack(anchor="w", pady=(6, 0))
 
             def mirar_peticiones():   # solo se enseña lo que la red de este nodo acepta hoy
                 try:
@@ -557,6 +571,7 @@ def ventana(P):
                     r.after(0, lambda: msg.config(text=T("net_err"), fg=ROJO))
             en_hilo(trabajo)
         boton(rc, T("claim_copy"), copiar_reclamo, primario=True).pack(side="left")
+        nint_pantalla.encajar(top, v, 0, 0, centrar=False)
 
     def abrir_copia(padre):
         """Copia y traspaso del nodo (nint_copia.py): mismo nodo en otro equipo, sin Keplr."""
@@ -570,6 +585,12 @@ def ventana(P):
                     pass
             P.poner_estado(clave=pub, alta=None, alta_pedida=None, nodo_pub=None, invitacion=None, fundador=None,
                            fundador_dia=None, saldo=None, error=None)
+            ya = getattr(P, "ciclo_ya", None)           # llegó la llave: que trabaje sin esperar 20 minutos
+            if ya:
+                try:
+                    ya()
+                except Exception:
+                    pass
             refrescar()
         nint_copia.dialogo(tk, padre, P.ajustes()["idioma"], P.CONF, P.URL,
                            {"etiqueta": etiqueta, "boton": boton, "F": F,
@@ -623,8 +644,10 @@ def ventana(P):
         boton(fb, T("val_leave"), lambda: peticion(v, ("dejar-validador",), "val_sent", aviso)).pack(side="left", padx=(8, 0))
 
     def abrir_votaciones():
-        v = tk.Toplevel(r, bg=NEGRO, padx=20, pady=16); v.title("NINT · " + T("votes_title")); v.resizable(False, False)
+        top = tk.Toplevel(r, bg=NEGRO); top.title("NINT · " + T("votes_title"))
+        v = nint_pantalla.desplazable(tk, top, NEGRO, padx=20, pady=16)
         cuerpo_v = tk.Frame(v, bg=NEGRO); cuerpo_v.pack(fill="both")
+        nint_pantalla.encajar(top, v, 420, 0, centrar=False)
         etiqueta(cuerpo_v, T("loading"), 10, GRIS).pack(anchor="w")
 
         def cargar():
@@ -674,12 +697,13 @@ def ventana(P):
                 boton(cuerpo_v, T("votes_undelegate"), lambda: enviar("delegar", "--a", "")).pack(anchor="w")
             elif len(inv) == 64:
                 boton(cuerpo_v, T("votes_delegate"), lambda: enviar("delegar", "--a", inv)).pack(anchor="w", pady=(8, 0))
+            nint_pantalla.encajar(top, v, 420, 0, centrar=False)
         en_hilo(cargar)
 
     # ---- refresco
     def dibujar_anillo(fase: str):
         cv = st["w"]["anillo"]; cv.delete("all")
-        color = {"paused": GRIS, "paused_battery": GRIS, "error": ROJO, "moved": GRIS}.get(fase, ORO)
+        color = {"paused": GRIS, "paused_battery": GRIS, "error": ROJO, "moved": GRIS, "waiting_node": GRIS}.get(fase, ORO)
         cx = cy = 66; rr = 48; t = 6
         a = st["angulo"] if fase in GIRA else 90.0
         cv.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, start=a, extent=-316, style="arc", outline=color, width=t)
@@ -706,7 +730,7 @@ def ventana(P):
             h = a_local(e.get("hasta"))
             sub = sub.format(h=h.strftime("%H:%M") if h else "…")
         w["sub"].config(text=sub)
-        w["calma"].config(text="" if fase in ("paused", "error", "moved") else T("calm"))
+        w["calma"].config(text="" if fase in ("paused", "error", "moved", "waiting_node") else T("calm"))
         mods = st.setdefault("mods", [modelo_legible(n) for n in (P.modelos() or [])])
         w["modelo"].config(text=(T("testing") + ": " + "; ".join(
             f"{t}, {T('by')} {emp}" if emp else t for t, emp in mods)) if mods else "")
@@ -748,7 +772,9 @@ def ventana(P):
         w["lend_q"].pack_forget()   # sin pregunta (Sebastian, 12 dic): se informa en la ficha y se apaga en Ajustes
         # Invitación.
         inv = e.get("invitacion") or {}
-        if inv.get("estado") in ("hecho", "pendiente", "nadie"):
+        if fase == "waiting_node":                      # su nodo ya tiene invitador: aquí no se pregunta
+            w["inv_pedir"].pack_forget(); w["inv_mio"].pack_forget()
+        elif inv.get("estado") in ("hecho", "pendiente", "nadie"):
             w["inv_pedir"].pack_forget(); w["inv_mio"].pack(fill="x")
             dicho = inv.get("invitador")
             w["inv_dicho"].config(text=T("invited_by").format(c=dicho[:8]) if dicho else "")
@@ -780,12 +806,17 @@ def ventana(P):
         r.after(50 if st.get("fase") in GIRA else 500, latido)
 
     construir()
-    r.update_idletasks()                                # que quepa todo (en Mac las letras salen más grandes)
-    alto = max(r.winfo_reqheight(), 760)
-    r.geometry(f"{max(r.winfo_reqwidth(), 720)}x{alto}"); r.minsize(680, alto)
+    # Tamaño según la pantalla: lo que pide el contenido (en Mac las letras salen más grandes), nunca más
+    # alto que la parte libre de la pantalla; si no cabe, el contenido se baja con la barra o el panel táctil.
+    nint_pantalla.encajar(r, hoja, 720, 760, ancho_min=680, alto_min=420)
     if mac:                                             # app sin icono en el Dock: traer la ventana al frente
         r.lift(); r.attributes("-topmost", True); r.after(600, lambda: r.attributes("-topmost", False))
         r.focus_force()
+    d_nodo = getattr(P, "DATOS", None)                  # «Ya tengo un nodo»: se abre directamente Copia y traspaso
+    if d_nodo is not None:
+        import nint_copia
+        if nint_copia.esperando(d_nodo):
+            r.after(700, lambda: abrir_copia(r))
     quitar = getattr(P, "quitar_abrir_votar", None)     # se abrió tras el aviso de una votación nueva
     if quitar and quitar():
         r.after(800, abrir_votaciones)

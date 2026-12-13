@@ -22,6 +22,8 @@ Uso (pruebas; las apps usan las funciones):
   nint_copia.py --config nodo.json --url https://nint.ch enviar          imprime el código
   nint_copia.py --config nodo.json --url https://nint.ch recibir         (código por la entrada estándar)
   nint_copia.py --config nodo.json --url https://nint.ch anunciar | comprobar
+  nint_copia.py --config nodo.json anteriores        nodos apartados en este equipo
+  nint_copia.py --config nodo.json --url https://nint.ch volver --archivo datos/clave-anterior-….pem
 """
 import argparse
 import base64
@@ -52,7 +54,10 @@ N_CODIGO = 2 ** 14              # el código ya tiene 100 bits al azar
 MIN_CONTRASENA = 8
 ALFABETO = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # sin I, O, 0 ni 1 (se confunden al copiarlo)
 LARGO_CODIGO = 20
+TRASPASO_MAX = 3600             # el código caduca en 1 h (TRASPASO_SEG del buzón)
+VIGILAR_SEG = 5                 # mientras se ve el código, cada cuánto se pregunta si ya se usó
 MARCA, EQUIPO = "trasladado.json", "equipo.id"
+ESPERA = "esperando-nodo"       # «Ya tengo un nodo»: este equipo no crea llave propia hasta que llegue la suya
 GUARDAR_ANTES = ("propios", "verificaciones", "estado.json", "enlace.json", "ciclos.jsonl", "pares.json")
 
 
@@ -142,6 +147,21 @@ def equipo(d: Path) -> str:
     return e
 
 
+def esperando(d: Path) -> bool:
+    """True si en este equipo dijeron «Ya tengo un nodo» y su llave todavía no ha llegado (copia o código).
+    Mientras tanto nadie crea una llave nueva ni pide el alta: así no queda un nodo provisional en la red."""
+    d = Path(d)
+    return (d / ESPERA).exists() and not (d / "clave.pem").exists()
+
+
+def esperar_nodo(d: Path, si: bool = True):
+    d = Path(d); d.mkdir(parents=True, exist_ok=True)
+    if si:
+        (d / ESPERA).write_text(ahora())
+    else:
+        (d / ESPERA).unlink(missing_ok=True)
+
+
 def trasladado(d: Path) -> dict | None:
     """Si la red dice que este nodo ahora funciona en otro equipo: {"hora": …}. Si no, None."""
     try:
@@ -218,7 +238,10 @@ def instalar(config: Path, pem: bytes) -> str:
     d = carpeta(config)
     pub = publica(serialization.load_pem_private_key(pem, None))
     actual = d / "clave.pem"
-    sello = time.strftime("%Y%m%d-%H%M%S")
+    sello, n = time.strftime("%Y%m%d-%H%M%S"), 1
+    while (d / f"clave-anterior-{sello}.pem").exists() or (d / f"antes-de-recuperar-{sello}").exists():
+        n += 1                                    # dos cambios en el mismo segundo: no pisar nada
+        sello = time.strftime("%Y%m%d-%H%M%S") + f"-{n}"
     if actual.exists():
         vieja = publica(serialization.load_pem_private_key(actual.read_bytes(), None))
         if vieja != pub:
@@ -236,6 +259,7 @@ def instalar(config: Path, pem: bytes) -> str:
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
             f.write(pem)
         tmp.replace(actual)
+    (d / ESPERA).unlink(missing_ok=True)
     (d / EQUIPO).write_text(secrets.token_hex(16))   # instalación nueva para la red (también en el mismo equipo)
     (d / MARCA).unlink(missing_ok=True)
     cfg = json.loads(config.read_text(encoding="utf-8"))
@@ -263,6 +287,48 @@ def recuperar(config: Path, archivo: Path, contrasena: str, url: str | None) -> 
     except (OSError, ValueError) as exc:
         raise ErrorCopia("archivo", str(exc))
     return _instalar_y_anunciar(config, url, descifrar(copia, contrasena))
+
+
+# ---------------------------------------------------------------- volver a un nodo apartado
+
+def actual(config: Path) -> str | None:
+    try:
+        return publica(serialization.load_pem_private_key((carpeta(config) / "clave.pem").read_bytes(), None))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def anteriores(config: Path) -> list:
+    """Nodos que estuvieron en este equipo y se apartaron al recuperar otro (clave-anterior-*.pem), del más
+    reciente al más antiguo, sin repetir y sin el actual: [{"archivo", "clave", "fecha"}]."""
+    d, ya, out = carpeta(config), {actual(config)}, []
+    for f in sorted(d.glob("clave-anterior-*.pem"), key=lambda x: x.stat().st_mtime, reverse=True):
+        try:
+            pub = publica(serialization.load_pem_private_key(f.read_bytes(), None))
+        except (OSError, ValueError, TypeError):
+            continue
+        if pub in ya:
+            continue
+        ya.add(pub)
+        out.append({"archivo": str(f), "clave": pub,
+                    "fecha": dt.datetime.fromtimestamp(f.stat().st_mtime, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    return out
+
+
+def volver(config: Path, archivo: Path, url: str | None) -> dict:
+    """Vuelve a ser el nodo de esa llave apartada. El nodo actual se aparta igual (no se borra), así que se
+    puede ir y volver las veces que haga falta. La red pasa a aceptar el trabajo de ese nodo desde aquí."""
+    archivo = Path(archivo)
+    if archivo.parent != carpeta(config) or not archivo.name.startswith("clave-anterior-"):
+        raise ErrorCopia("archivo", "no es una llave apartada de este equipo")
+    try:
+        pem = archivo.read_bytes()
+        serialization.load_pem_private_key(pem, None)
+    except (OSError, ValueError, TypeError) as exc:
+        raise ErrorCopia("archivo", str(exc))
+    res = _instalar_y_anunciar(config, url, pem)
+    archivo.unlink(missing_ok=True)       # ahora es clave.pem; la que había quedó como otra clave-anterior
+    return res
 
 
 # ---------------------------------------------------------------- traspaso con código
@@ -313,21 +379,37 @@ TEXTOS = {
         "backup_h": "Copia del nodo",
         "backup_note": "Un archivo protegido con una contraseña que eliges tú. Puedes guardarlo en iCloud, "
                        "Google Drive o mandártelo por correo: sin la contraseña no sirve para nada. "
-                       "Si pierdes la contraseña, nadie puede recuperarla.",
+                       "Si pierdes la contraseña, nadie puede recuperarla. El archivo no se abre con doble clic: se usa desde aquí, con «Recuperar desde una copia».",
         "backup_save": "Guardar copia del nodo…", "backup_load": "Recuperar desde una copia…",
         "move_h": "Pasar a otro equipo",
         "move_note": "Instala NINT en el equipo nuevo y escribe allí el código que sale aquí. "
                      "El código vale una sola vez y caduca en 1 hora.",
         "move_send": "Mostrar código para el equipo nuevo", "move_recv": "Tengo un código",
+        "moved_now": "Listo: tu nodo ya funciona en el otro equipo. Este equipo deja de trabajar para él ahora mismo.",
+        "intro_bring": "Trae aquí tu nodo: seguirás siendo el mismo, con tus NINT, tus invitados y tu número de fundador.",
+        "bring_file_h": "Con la copia del nodo",
+        "bring_file_note": "El archivo .nint que guardaste (iCloud, Google Drive, correo…) y su contraseña.",
+        "bring_code_h": "Con un código del otro equipo",
+        "bring_code_note": "Si el otro equipo aún funciona: ábrelo, ve a Detalles → Copia y traspaso → «Mostrar código para el equipo nuevo» y escribe aquí el código. El otro equipo deja de trabajar para el nodo.",
+        "welcome_h": "Bienvenido a NINT",
+        "welcome_q": "¿Es tu primer nodo, o ya tienes uno en otro equipo?",
+        "welcome_note": "Si ya tienes un nodo, tráelo con su copia o con un código: seguirás siendo el mismo nodo, con tus NINT y tus invitados.",
+        "start_new": "Empezar un nodo nuevo", "have_node": "Ya tengo un nodo",
         "pw": "Contraseña (mínimo 8 caracteres)", "pw2": "Repite la contraseña", "pw_open": "Contraseña de la copia",
         "ok": "Aceptar", "cancel": "Cancelar", "working": "Un momento…",
-        "saved": "Copia guardada. Guárdala junto con tu contraseña en un sitio seguro.",
+        "saved": "Copia guardada. Guárdala junto con tu contraseña en un sitio seguro. Es un archivo cifrado: no se abre con doble clic, se usa desde NINT con «Recuperar desde una copia».",
         "code_title": "Código para el equipo nuevo",
         "code_note": "Escríbelo en la app NINT del equipo nuevo (Detalles → Copia y traspaso → Tengo un código). "
                      "Caduca a las {h}. Cuando el equipo nuevo lo use, este equipo dejará de trabajar para este nodo.",
         "code_ask": "Código que salió en el otro equipo",
-        "confirm": "Este equipo pasará a ser el nodo {c}. La llave que tiene ahora se aparta (no se borra) "
-                   "y el otro equipo dejará de trabajar para ese nodo. ¿Seguir?",
+        "confirm": "Este equipo pasará a ser el nodo {c}.\n\nEl nodo que tiene ahora ({a}) se aparta: no se borra, pero deja "
+                   "de trabajar aquí hasta que vuelvas a él con «Volver al nodo anterior». Te recomendamos guardar antes su copia.\n\n"
+                   "El otro equipo dejará de trabajar para el nodo {c}.",
+        "go_on": "Seguir", "save_first": "Guardar antes su copia",
+        "prev_h": "Nodos apartados en este equipo",
+        "prev_note": "Al recuperar otro nodo aquí, el que había se apartó sin borrarse. Puedes volver a él cuando quieras.",
+        "prev_btn": "Volver al nodo {c}",
+        "back_confirm": "Este equipo volverá a ser el nodo {c}. El nodo de ahora ({a}) se aparta y podrás volver a él igual.",
         "done": "Listo: este equipo ya es el nodo {c}. Sigue con su saldo, sus invitados y su número de fundador.",
         "done_later": "Listo: este equipo ya es el nodo {c}. Avisará a la red en cuanto tenga conexión.",
         "e_corta": "La contraseña tiene que tener al menos 8 caracteres.",
@@ -346,21 +428,37 @@ TEXTOS = {
         "backup_h": "Node backup",
         "backup_note": "A file protected with a password you choose. You can keep it in iCloud, Google Drive "
                        "or email it to yourself: without the password it is useless. "
-                       "If you lose the password, nobody can recover it.",
+                       "If you lose the password, nobody can recover it. The file doesn't open with a double click: you use it from here, with “Restore from a backup”.",
         "backup_save": "Save node backup…", "backup_load": "Restore from a backup…",
         "move_h": "Move to another computer",
         "move_note": "Install NINT on the new computer and type there the code shown here. "
                      "The code works once and expires in 1 hour.",
         "move_send": "Show code for the new computer", "move_recv": "I have a code",
+        "moved_now": "Done: your node now runs on the other computer. This one stops working for it right now.",
+        "intro_bring": "Bring your node here: you stay the same node, with your NINT, your invitees and your founder number.",
+        "bring_file_h": "With the node backup",
+        "bring_file_note": "The .nint file you saved (iCloud, Google Drive, email…) and its password.",
+        "bring_code_h": "With a code from the other computer",
+        "bring_code_note": "If the other computer still works: open it, go to Details → Backup and transfer → «Show code for the new computer» and type the code here. The other computer stops working for the node.",
+        "welcome_h": "Welcome to NINT",
+        "welcome_q": "Is this your first node, or do you already have one on another computer?",
+        "welcome_note": "If you already have a node, bring it here with its backup or a code: you stay the same node, with your NINT and your invitees.",
+        "start_new": "Start a new node", "have_node": "I already have a node",
         "pw": "Password (at least 8 characters)", "pw2": "Repeat the password", "pw_open": "Backup password",
         "ok": "OK", "cancel": "Cancel", "working": "One moment…",
-        "saved": "Backup saved. Keep it, and your password, somewhere safe.",
+        "saved": "Backup saved. Keep it, and your password, somewhere safe. It is an encrypted file: it doesn't open with a double click, you use it from NINT with “Restore from a backup”.",
         "code_title": "Code for the new computer",
         "code_note": "Type it in the NINT app on the new computer (Details → Backup and transfer → I have a code). "
                      "It expires at {h}. When the new computer uses it, this computer stops working for this node.",
         "code_ask": "Code shown on the other computer",
-        "confirm": "This computer will become node {c}. Its current key is set aside (not deleted) "
-                   "and the other computer will stop working for that node. Continue?",
+        "confirm": "This computer will become node {c}.\n\nIts current node ({a}) is set aside: it is not deleted, but it "
+                   "stops working here until you go back to it with “Back to the previous node”. We recommend saving its backup first.\n\n"
+                   "The other computer will stop working for node {c}.",
+        "go_on": "Continue", "save_first": "Save its backup first",
+        "prev_h": "Nodes set aside on this computer",
+        "prev_note": "When another node was restored here, the one before was set aside, not deleted. You can go back to it whenever you like.",
+        "prev_btn": "Back to node {c}",
+        "back_confirm": "This computer will be node {c} again. The current node ({a}) is set aside and you can go back to it the same way.",
         "done": "Done: this computer is now node {c}, with its balance, invitations and founder number.",
         "done_later": "Done: this computer is now node {c}. It will tell the network as soon as it is online.",
         "e_corta": "The password needs at least 8 characters.",
@@ -384,6 +482,37 @@ MOVIDO = {
 }
 
 
+def bienvenida(tk, padre, idioma: str, ui: dict):
+    """Primera apertura en un equipo sin nodo: «Empezar un nodo nuevo» → "nuevo"; «Ya tengo un nodo» → "tengo"
+    (quien llama deja la marca de espera y abre «Copia y traspaso…»). Si cierran la ventana: None."""
+    c, etiqueta, boton = ui["colores"], ui["etiqueta"], ui["boton"]
+    NEGRO, GRIS, ORO, BLANCO = c["NEGRO"], c["GRIS"], c["ORO"], c["BLANCO"]
+    T = lambda k: TEXTOS.get(idioma, TEXTOS["en"]).get(k, TEXTOS["en"].get(k, k))   # noqa: E731
+    q = tk.Toplevel(padre, bg=NEGRO, padx=24, pady=20); q.title("NINT"); q.resizable(False, False)
+    try:
+        q.transient(padre)
+    except Exception:
+        pass
+    res = {"v": None}
+    etiqueta(q, T("welcome_h"), 14, ORO, "bold").pack(anchor="w")
+    etiqueta(q, T("welcome_q"), 11, BLANCO, wraplength=480, justify="left").pack(anchor="w", pady=(10, 0))
+    etiqueta(q, T("welcome_note"), 9, GRIS, wraplength=480, justify="left").pack(anchor="w", pady=(6, 0))
+    fb = tk.Frame(q, bg=NEGRO); fb.pack(anchor="w", pady=(16, 0))
+
+    def elegir(x):
+        res["v"] = x; q.destroy()
+    boton(fb, T("start_new"), lambda: elegir("nuevo"), primario=True).pack(side="left")
+    boton(fb, T("have_node"), lambda: elegir("tengo")).pack(side="left", padx=(8, 0))
+    q.update_idletasks()
+    try:
+        q.grab_set()
+    except Exception:
+        pass
+    q.lift(); q.focus_force()
+    q.wait_window()
+    return res["v"]
+
+
 def dialogo(tk, padre, idioma: str, config: Path, url: str, ui: dict, al_cambiar=None, log=None):
     """Ventana «Copia y traspaso». ui: {"etiqueta", "boton", "colores": {NEGRO, PANEL, GRIS, ORO, BLANCO, ROJO,
     VERDE}, "F": fuente(tam, peso)}. al_cambiar(pub) se llama (en el hilo de Tk) si este equipo pasa a ser otro nodo."""
@@ -395,7 +524,7 @@ def dialogo(tk, padre, idioma: str, config: Path, url: str, ui: dict, al_cambiar
     ORO, ROJO, VERDE = c["ORO"], c["ROJO"], c.get("VERDE", "#9fd3a5")
     v = tk.Toplevel(padre, bg=NEGRO, padx=20, pady=16)
     v.title("NINT · " + T("title")); v.resizable(False, False)
-    etiqueta(v, T("intro"), 10, BLANCO, wraplength=540, justify="left").pack(anchor="w")
+    etiqueta(v, T("intro" if actual(config) else "intro_bring"), 10, BLANCO, wraplength=540, justify="left").pack(anchor="w")
     aviso = etiqueta(v, "", 9, GRIS, wraplength=540, justify="left")
 
     def decir(texto, color=GRIS):
@@ -443,6 +572,7 @@ def dialogo(tk, padre, idioma: str, config: Path, url: str, ui: dict, al_cambiar
         pub = res.get("clave", "")
         tarde = isinstance(res.get("anuncio"), dict) and res["anuncio"].get("error")
         decir(T("done_later" if tarde else "done").format(c=pub[:8]), VERDE)
+        pintar_anteriores()
         if al_cambiar:
             al_cambiar(pub)
 
@@ -463,8 +593,31 @@ def dialogo(tk, padre, idioma: str, config: Path, url: str, ui: dict, al_cambiar
         if f:
             en_hilo(lambda: guardar(config, Path(f), r[0]), lambda _p: decir(T("saved"), VERDE))
 
-    def confirmar(pub_nuevo=None) -> bool:
-        return messagebox.askokcancel("NINT", T("confirm").format(c=(pub_nuevo or "")[:8] or "…"), parent=v, icon="warning")
+    def confirmar(pub_nuevo=None, texto="confirm") -> bool:
+        """Seguir / Guardar antes su copia / Cancelar. Si este equipo no tiene nodo todavía, no se pregunta."""
+        a = actual(config)
+        if pub_nuevo and a == pub_nuevo:
+            return True                                   # ya es ese nodo: no se aparta nada
+        if not a:
+            return True                                   # equipo sin nodo: no se aparta nada, no hace falta preguntar
+        q = tk.Toplevel(v, bg=NEGRO, padx=18, pady=14); q.title("NINT"); q.resizable(False, False)
+        q.transient(v); q.grab_set()
+        res = {"v": False}
+        etiqueta(q, T(texto).format(c=(pub_nuevo or "")[:8] or "…", a=a[:8]), 10, BLANCO, wraplength=460,
+                 justify="left").pack(anchor="w")
+        fb = tk.Frame(q, bg=NEGRO); fb.pack(anchor="w", pady=(14, 0))
+
+        def seguir():
+            res["v"] = True; q.destroy()
+
+        def copia_antes():
+            q.destroy(); guardar_copia()
+        boton(fb, T("go_on"), seguir, primario=True).pack(side="left")
+        boton(fb, T("save_first"), copia_antes).pack(side="left", padx=(8, 0))
+        boton(fb, T("cancel"), q.destroy).pack(side="left", padx=(8, 0))
+        q.bind("<Escape>", lambda *_: q.destroy())
+        q.wait_window()
+        return res["v"]
 
     def recuperar_copia():
         f = filedialog.askopenfilename(parent=v, filetypes=[(T("file_kind"), "*.nint"), ("*", "*")])
@@ -491,8 +644,37 @@ def dialogo(tk, padre, idioma: str, config: Path, url: str, ui: dict, al_cambiar
                 tzinfo=dt.timezone.utc).astimezone().strftime("%H:%M")
         except ValueError:
             pass
-        etiqueta(q, T("code_note").format(h=h), 9, GRIS, wraplength=480, justify="left").pack(anchor="w", pady=(10, 0))
+        nota = etiqueta(q, T("code_note").format(h=h), 9, GRIS, wraplength=480, justify="left")
+        nota.pack(anchor="w", pady=(10, 0))
         boton(q, T("ok"), q.destroy, primario=True).pack(anchor="w", pady=(12, 0))
+        fin = time.time() + TRASPASO_MAX
+
+        def vigilar():
+            """Mientras se ve el código, pregunta a la red cada pocos segundos si el otro equipo ya lo usó: así
+            este equipo deja de trabajar al momento, sin esperar a su siguiente vuelta (hasta 20 minutos)."""
+            if time.time() > fin:
+                return
+
+            def correr():
+                try:
+                    hecho = comprobar(config, url)
+                except Exception:
+                    hecho = False
+                try:
+                    v.after(0, lambda: listo() if hecho else v.after(VIGILAR_SEG * 1000, vigilar))
+                except Exception:                          # la ventana ya se cerró
+                    pass
+            threading.Thread(target=correr, daemon=True).start()
+
+        def listo():
+            try:
+                cod.config(fg=GRIS); nota.config(text=T("moved_now"), fg=BLANCO)
+            except Exception:
+                pass
+            decir(T("moved_now"))
+            if log:
+                log("copia del nodo: el otro equipo ya usó el código; este deja de trabajar")
+        v.after(VIGILAR_SEG * 1000, vigilar)
 
     def recibir_codigo():
         r = pedir_texto("code_ask", ["code_ask"], oculto=False)
@@ -505,14 +687,40 @@ def dialogo(tk, padre, idioma: str, config: Path, url: str, ui: dict, al_cambiar
         if confirmar():
             en_hilo(lambda: recibir(config, url, r[0]), terminado)
 
-    for h, nota, botones in (("backup_h", "backup_note", (("backup_save", guardar_copia, True), ("backup_load", recuperar_copia, False))),
-                             ("move_h", "move_note", (("move_send", lambda: en_hilo(lambda: enviar(config, url), mostrar_codigo), True),
-                                                      ("move_recv", recibir_codigo, False)))):
+    secciones = (("backup_h", "backup_note", (("backup_save", guardar_copia, True), ("backup_load", recuperar_copia, False))),
+                 ("move_h", "move_note", (("move_send", lambda: en_hilo(lambda: enviar(config, url), mostrar_codigo), True),
+                                          ("move_recv", recibir_codigo, False))))
+    if actual(config) is None:                       # «Ya tengo un nodo»: aquí solo se trae, no hay nada que guardar
+        secciones = (("bring_file_h", "bring_file_note", (("backup_load", recuperar_copia, True),)),
+                     ("bring_code_h", "bring_code_note", (("move_recv", recibir_codigo, True),)))
+    for h, nota, botones in secciones:
         etiqueta(v, T(h), 11, ORO, "bold").pack(anchor="w", pady=(16, 0))
         etiqueta(v, T(nota), 9, GRIS, wraplength=540, justify="left").pack(anchor="w", pady=(4, 0))
         fb = tk.Frame(v, bg=NEGRO); fb.pack(anchor="w", pady=(8, 0))
         for i, (k, orden, prim) in enumerate(botones):
             boton(fb, T(k), orden, primario=prim).pack(side="left", padx=(0 if i == 0 else 8, 0))
+    # Nodos apartados (solo si hay): volver a ellos con un botón.
+    caja = tk.Frame(v, bg=NEGRO); caja.pack(anchor="w", fill="x")
+
+    def volver_a(x):
+        if confirmar(x["clave"], "back_confirm"):
+            en_hilo(lambda: volver(config, Path(x["archivo"]), url), terminado)
+
+    def pintar_anteriores():
+        for hijo in caja.winfo_children():
+            hijo.destroy()
+        try:
+            lista = anteriores(config)[:3]
+        except Exception:
+            lista = []
+        if not lista:
+            return
+        etiqueta(caja, T("prev_h"), 11, ORO, "bold").pack(anchor="w", pady=(16, 0))
+        etiqueta(caja, T("prev_note"), 9, GRIS, wraplength=540, justify="left").pack(anchor="w", pady=(4, 0))
+        fb = tk.Frame(caja, bg=NEGRO); fb.pack(anchor="w", pady=(8, 0))
+        for i, x in enumerate(lista):
+            boton(fb, T("prev_btn").format(c=x["clave"][:8]), lambda x=x: volver_a(x)).pack(side="left", padx=(0 if i == 0 else 8, 0))
+    pintar_anteriores()
     aviso.pack(anchor="w", pady=(14, 0))
     return v
 
@@ -523,7 +731,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=Path, required=True)
     ap.add_argument("--url", default=None)
-    ap.add_argument("orden", choices=("guardar", "recuperar", "enviar", "recibir", "anunciar", "comprobar"))
+    ap.add_argument("orden", choices=("guardar", "recuperar", "enviar", "recibir", "anunciar", "comprobar", "anteriores", "volver"))
     ap.add_argument("--archivo", type=Path)
     a = ap.parse_args()
     leer = lambda: sys.stdin.readline().rstrip("\r\n")   # noqa: E731  (nunca en la línea de órdenes)
@@ -536,6 +744,10 @@ def main():
             out = enviar(a.config, a.url)
         elif a.orden == "recibir":
             out = recibir(a.config, a.url, leer())
+        elif a.orden == "anteriores":
+            out = anteriores(a.config)
+        elif a.orden == "volver":
+            out = volver(a.config, a.archivo, a.url)
         elif a.orden == "anunciar":
             out = anunciar(a.config, a.url)
         else:

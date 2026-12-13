@@ -581,6 +581,19 @@ def migrar_nodo_viejo():
     poner_estado(migrado=ahora())
 
 
+ESPERA = DATOS / "esperando-nodo"   # «Ya tengo un nodo» (0.1.13): no se crea llave hasta que llegue la suya
+
+
+def esperando_nodo() -> bool:
+    return ESPERA.exists() and not (DATOS / "clave.pem").exists()
+
+
+def falta_elegir() -> bool:
+    """Primera apertura sin nodo: ni llave propia ni nodo PowerShell viejo que migrar → se pregunta antes de crearla."""
+    viejo = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "NINT-nodo" / "datos" / "clave.pem"
+    return not (DATOS / "clave.pem").exists() and not viejo.exists()
+
+
 def preparar() -> str | None:
     """Configuración (rutas del paquete actual), clave del nodo y alta en la red. Devuelve la clave."""
     DATOS.mkdir(parents=True, exist_ok=True)
@@ -765,7 +778,7 @@ def hilo_vigia():
     while True:
         time.sleep(15)
         try:
-            if not (solo_firmante() or PAUSA.exists() or pausa_por_bateria()):
+            if not (solo_firmante() or PAUSA.exists() or pausa_por_bateria() or esperando_nodo()):
                 vigia_presta()
         except Exception as exc:
             log(f"vigía del préstamo: {type(exc).__name__}: {exc}")
@@ -981,6 +994,10 @@ def ciclo():
         parar_presta()
         poner_estado(fase="moved", ultimo_ciclo=ahora())
         return
+    if esperando_nodo():                                # espera la llave de su nodo (Copia y traspaso)
+        parar_presta()
+        poner_estado(fase="waiting_node", ultimo_ciclo=ahora())
+        return
     poner_estado(fase="working", inicio_ciclo=ahora())
     preparar_codigo()
     if not leer_estado().get("clave") or not leer_estado().get("alta_pedida"):
@@ -1046,7 +1063,8 @@ def fondo():
         f"prestar memoria: {'sí' if ajustes().get('prestar', True) else 'no'}"
         + ("" if not RPC_EXE.exists() or ssh_sistema() else " (falta ssh.exe de Windows: no se podrá prestar)"))
     try:
-        preparar()
+        if not esperando_nodo():
+            preparar()
     except Exception as exc:
         log(f"preparar con error: {type(exc).__name__}: {exc}")
     threading.Thread(target=hilo_firmante, daemon=True).start()
@@ -1227,6 +1245,8 @@ TEXTOS = {
         "err_prepare": "The node couldn't get ready. NINT will try again by itself.",
         "err_other": "Something went wrong in the last run. NINT will try again by itself.",
         "moved": "Running on another computer", "backup": "Backup and transfer…",
+        "waiting_node": "Waiting for your node",
+        "sub_waiting_node": "Bring it here from Details → Backup and transfer, with its backup or a code. Changed your mind? Close NINT, open it again and choose «Start a new node».",
         "sub_moved": "This node now runs on another computer, so this one no longer works for it. You can uninstall NINT here, or bring the node back with Details → Backup and transfer.",
         "lang": "ES",
     },
@@ -1286,6 +1306,8 @@ TEXTOS = {
         "err_prepare": "El nodo no pudo prepararse. NINT lo volverá a intentar solo.",
         "err_other": "Algo falló en el último trabajo. NINT lo volverá a intentar solo.",
         "moved": "Funciona en otro equipo", "backup": "Copia y traspaso…",
+        "waiting_node": "Esperando tu nodo",
+        "sub_waiting_node": "Tráelo desde Detalles → Copia y traspaso, con su copia o con un código. ¿Prefieres empezar uno nuevo? Cierra NINT, ábrelo otra vez y elige «Empezar un nodo nuevo».",
         "sub_moved": "Este nodo funciona ahora en otro equipo, así que este ya no trabaja para él. Puedes desinstalar NINT aquí, o volver a traer el nodo con Detalles → Copia y traspaso.",
         "lang": "EN",
     },
@@ -1341,11 +1363,13 @@ def ventana():
         pass
     import tkinter as tk
     import webbrowser
-    lanzar_fondo()
+    elegir = falta_elegir()                             # equipo sin nodo: primero se pregunta (abajo)
+    if not elegir:
+        lanzar_fondo()
     r = tk.Tk()
     r.title("NINT")
     r.configure(bg=NEGRO)
-    r.geometry("720x780"); r.minsize(680, 740)
+    r.geometry("720x780")
     try:
         r.iconphoto(True, tk.PhotoImage(file=str(ICONO)))
     except Exception:
@@ -1353,6 +1377,8 @@ def ventana():
     fam = "Segoe UI" if os.name == "nt" else "Noto Sans"
     F = lambda tam, peso="normal": (fam, tam, peso)     # noqa: E731
     st = {"angulo": 90.0, "copiado": 0.0, "aviso": "", "aviso_hasta": 0.0, "cuerpo": None}
+    import nint_pantalla                                # que la ventana quepa en pantallas pequeñas (0.1.13)
+    hoja = nint_pantalla.desplazable(tk, r, NEGRO)      # si no cabe, sale una barra para bajar
 
     def T(k: str) -> str:
         return TEXTOS[ajustes()["idioma"]].get(k, TEXTOS["en"].get(k, k))
@@ -1373,7 +1399,7 @@ def ventana():
     def construir():
         if st["cuerpo"] is not None:
             st["cuerpo"].destroy()
-        cuerpo = tk.Frame(r, bg=NEGRO, padx=22, pady=18); cuerpo.pack(fill="both", expand=True)
+        cuerpo = tk.Frame(hoja, bg=NEGRO, padx=22, pady=18); cuerpo.pack(fill="both", expand=True)
         st["cuerpo"] = cuerpo
         w = st["w"] = {}
 
@@ -1546,6 +1572,7 @@ def ventana():
         def al_cambiar(pub):
             poner_estado(clave=pub, nodo_pub=pub, alta=None, alta_pedida=None, invitacion=None, fundador=None,
                          fundador_dia=None, error=None, error_detalle=None)
+            (DATA / "ya").write_text("1"); lanzar_fondo()   # llegó la llave: que trabaje ya
             refrescar()
         nint_copia.dialogo(tk, padre, ajustes()["idioma"], CONF, URL,
                            {"etiqueta": etiqueta, "boton": boton, "F": F,
@@ -1554,7 +1581,8 @@ def ventana():
                            al_cambiar=al_cambiar, log=log)
 
     def abrir_detalles():
-        v = tk.Toplevel(r, bg=NEGRO, padx=20, pady=16); v.title("NINT · " + T("details")); v.resizable(False, False)
+        top = tk.Toplevel(r, bg=NEGRO); top.title("NINT · " + T("details"))
+        v = nint_pantalla.desplazable(tk, top, NEGRO, padx=20, pady=16)
         e = leer_estado()
         for k, val in ((T("key"), e.get("clave", "…")), (T("network"), T(e.get("alta") or "unknown")),
                        (T("version"), VERSION)):
@@ -1569,7 +1597,7 @@ def ventana():
                 os.startfile(str(LOG))                  # noqa: solo Windows
         boton(f, T("log"), abrir_registro).pack(side="left")
         boton(f, T("diag"), copiar_diagnostico).pack(side="left", padx=(8, 0))
-        boton(f, T("backup"), lambda: abrir_copia(v), primario=True).pack(side="left", padx=(8, 0))
+        boton(f, T("backup"), lambda: abrir_copia(top), primario=True).pack(side="left", padx=(8, 0))
         # La cuenta del nodo se ve en la web (la app de la Store no enseña cifras de NINT). La clave va
         # tras «#»: el navegador no la manda al servidor con la página, solo la usa la propia página.
         clave_web = e.get("clave") or ""
@@ -1602,10 +1630,13 @@ def ventana():
                     r.after(0, lambda: msg.config(text=T("net_err"), fg=ROJO))
             threading.Thread(target=trabajo, daemon=True).start()
         boton(rc, T("claim_copy"), copiar_reclamo, primario=True).pack(side="left")
+        nint_pantalla.encajar(top, v, 0, 0, centrar=False)
 
     def abrir_votaciones():
-        v = tk.Toplevel(r, bg=NEGRO, padx=20, pady=16); v.title("NINT · " + T("votes_title")); v.resizable(False, False)
+        top = tk.Toplevel(r, bg=NEGRO); top.title("NINT · " + T("votes_title"))
+        v = nint_pantalla.desplazable(tk, top, NEGRO, padx=20, pady=16)
         cuerpo_v = tk.Frame(v, bg=NEGRO); cuerpo_v.pack(fill="both")
+        nint_pantalla.encajar(top, v, 420, 0, centrar=False)
         etiqueta(cuerpo_v, T("loading"), 10, GRIS).pack(anchor="w")
 
         def cargar():
@@ -1654,12 +1685,14 @@ def ventana():
                 boton(cuerpo_v, T("votes_undelegate"), lambda: enviar("delegar", "--a", "")).pack(anchor="w")
             elif len(inv) == 64:
                 boton(cuerpo_v, T("votes_delegate"), lambda: enviar("delegar", "--a", inv)).pack(anchor="w", pady=(8, 0))
+            if top.winfo_exists():
+                nint_pantalla.encajar(top, v, 420, 0, centrar=False)
         threading.Thread(target=cargar, daemon=True).start()
 
     # ---- refresco
     def dibujar_anillo(fase: str):
         cv = st["w"]["anillo"]; cv.delete("all")
-        color = {"paused": GRIS, "paused_battery": GRIS, "error": ROJO, "moved": GRIS}.get(fase, ORO)
+        color = {"paused": GRIS, "paused_battery": GRIS, "error": ROJO, "moved": GRIS, "waiting_node": GRIS}.get(fase, ORO)
         cx = cy = 66; rr = 48; t = 6
         gira = fase in ("working", "downloading", "starting", "preparing")
         a = st["angulo"] if gira else 90.0
@@ -1673,8 +1706,10 @@ def ventana():
 
     def refrescar(animar=False):
         w = st["w"]; e = leer_estado()
-        fase = "moved" if (DATOS / "trasladado.json").exists() else "paused" if PAUSA.exists() else (e.get("fase") or "preparing")
-        if fase not in ("working", "waiting", "paused", "paused_battery", "starting", "downloading", "error", "signer_only", "moved"):
+        fase = "moved" if (DATOS / "trasladado.json").exists() else "waiting_node" if esperando_nodo() \
+            else "paused" if PAUSA.exists() else (e.get("fase") or "preparing")
+        if fase not in ("working", "waiting", "paused", "paused_battery", "starting", "downloading", "error", "signer_only",
+                        "moved", "waiting_node"):
             fase = "preparing"                         # textos de versiones anteriores
         w["fase"].config(text=T(fase), fg=ROJO if fase == "error" else BLANCO)
         sub = T("sub_" + fase)
@@ -1688,7 +1723,7 @@ def ventana():
             h = a_local(e.get("hasta"))
             sub = sub.format(h=h.strftime("%H:%M") if h else "…")
         w["sub"].config(text=sub)
-        w["calma"].config(text="" if fase in ("paused", "error", "moved") else T("calm"))
+        w["calma"].config(text="" if fase in ("paused", "error", "moved", "waiting_node") else T("calm"))
         mods = st.setdefault("mods", [modelo_legible(n) for n in modelos_auditados()])
         w["modelo"].config(text=(T("testing") + ": " + "; ".join(
             f"{t}, {T('by')} {emp}" if emp else t for t, emp in mods)) if mods else "")
@@ -1727,7 +1762,9 @@ def ventana():
         w["lend_q"].pack_forget()   # sin pregunta (Sebastian, 12 dic): se informa en la ficha y se apaga en Ajustes
         # Invitación.
         inv = e.get("invitacion") or {}
-        if inv.get("estado") in ("hecho", "pendiente", "nadie"):
+        if fase == "waiting_node":                      # su nodo ya tiene invitador: aquí no se pregunta
+            w["inv_pedir"].pack_forget(); w["inv_mio"].pack_forget()
+        elif inv.get("estado") in ("hecho", "pendiente", "nadie"):
             w["inv_pedir"].pack_forget(); w["inv_mio"].pack(fill="x")
             dicho = inv.get("invitador")
             w["inv_dicho"].config(text=T("invited_by").format(c=dicho[:8]) if dicho else "")
@@ -1756,9 +1793,20 @@ def ventana():
         r.after(50 if st.get("fase") in ("working", "downloading", "starting", "preparing") else 500, latido)
 
     construir()
-    r.update_idletasks()                                # que quepa todo (p. ej. la pregunta de prestar memoria)
-    alto = max(r.winfo_reqheight(), 780)
-    r.geometry(f"720x{alto}"); r.minsize(680, min(alto, 740))
+    # Tamaño según la pantalla: lo que pide el contenido (mín. 720x780), nunca más alto que la parte libre
+    # de la pantalla; si no cabe, el contenido se baja con la barra o la rueda.
+    nint_pantalla.encajar(r, hoja, 720, 780, ancho_min=680, alto_min=420)
+    if elegir:                                          # equipo sin nodo: ¿nuevo o ya tengo uno?
+        import nint_copia
+        ui_c = {"etiqueta": etiqueta, "boton": boton, "F": F,
+                "colores": {"NEGRO": NEGRO, "PANEL": PANEL, "GRIS": GRIS, "ORO": ORO, "BLANCO": BLANCO}}
+        eleccion = nint_copia.bienvenida(tk, r, ajustes()["idioma"], ui_c)
+        if eleccion is None:                            # cerró sin elegir: se pregunta la próxima vez
+            r.destroy(); return
+        nint_copia.esperar_nodo(DATOS, eleccion == "tengo")
+        lanzar_fondo()
+        if eleccion == "tengo":
+            r.after(300, lambda: abrir_copia(r))
     if leer_estado().get("abrir_votar"):                 # se abrió desde la notificación de una votación nueva
         poner_estado(abrir_votar=False)
         r.after(800, abrir_votaciones)
