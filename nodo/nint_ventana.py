@@ -42,7 +42,7 @@ def idioma_nodo(defecto: str, dir_nodo=None) -> str:
         if dir_nodo:
             from pathlib import Path
             i = json.loads((Path(dir_nodo) / "nodo.json").read_text()).get("idioma")
-            if isinstance(i, str) and len(i) >= 2:
+            if isinstance(i, str) and len(i) >= 2 and i.lower() != "no":   # "no" = no compartirlo (no es noruego)
                 return i[:2].lower()
     except Exception:
         pass
@@ -157,6 +157,9 @@ TEXTOS = {
         "votes_delegated": "Your inviter votes for you when you don't vote. Your own vote always counts first.",
         "only_plugged": "Work only when the charger is connected",
         "lend": "Lend memory to the network",
+        "share_lang": "Share this computer's language",
+        "share_lang_note": "Only the language code (for example \"en\") goes with the node's signed answers, so tests\n"
+                           "come in the languages people use. Nothing else about you.",
         "lend_note": "When the network asks, part of this Mac's free memory helps run AI models too big for one computer.\n"
                      "It stops by itself if you need the memory, on low battery or when NINT is paused.",
         "lend_q": "Lending memory to the network is on",
@@ -232,6 +235,9 @@ TEXTOS = {
         "votes_delegated": "Quien te invitó vota por ti cuando tú no votas. Tu propio voto siempre cuenta primero.",
         "only_plugged": "Trabajar solo con el cargador conectado",
         "lend": "Prestar memoria a la red",
+        "share_lang": "Compartir el idioma de este equipo",
+        "share_lang_note": "Solo el código del idioma (por ejemplo \"es\") va con las respuestas firmadas del nodo, para que\n"
+                           "las pruebas salgan en los idiomas que usa la gente. Nada más sobre ti.",
         "lend_note": "Cuando la red lo pide, parte de la memoria libre de este Mac ayuda a usar modelos de IA que no caben en una sola computadora.\n"
                      "Se para sola si necesitas la memoria, con batería baja o cuando NINT está en pausa.",
         "lend_q": "Prestar memoria a la red está encendido",
@@ -544,6 +550,27 @@ def ventana(P):
                            activebackground=NEGRO, activeforeground=BLANCO, font=F(10),
                            command=lambda: (P.poner_ajuste(prestar=var_p.get()), refrescar())).pack(anchor="w", pady=(14, 0))
             etiqueta(v, T("lend_note"), 9, GRIS).pack(anchor="w", pady=(6, 0))
+        conf = getattr(P, "CONF", None)
+        if conf is not None:                            # idioma del equipo en las respuestas firmadas (ia-atacante-2)
+            def idioma_compartido() -> bool:
+                c = P.leer_json(conf, None)
+                return not (isinstance(c, dict) and str(c.get("idioma", "")).lower() == "no")
+
+            def poner_idioma(si: bool):
+                c = P.leer_json(conf, None)
+                if not isinstance(c, dict):
+                    return
+                if si:
+                    if str(c.get("idioma", "")).lower() == "no":
+                        c.pop("idioma", None)
+                else:
+                    c["idioma"] = "no"
+                P.escribir_json(conf, c)
+            var_i = tk.BooleanVar(value=idioma_compartido())
+            tk.Checkbutton(v, text=T("share_lang"), variable=var_i, bg=NEGRO, fg=BLANCO, selectcolor=PANEL,
+                           activebackground=NEGRO, activeforeground=BLANCO, font=F(10),
+                           command=lambda: poner_idioma(var_i.get())).pack(anchor="w", pady=(14, 0))
+            etiqueta(v, T("share_lang_note"), 9, GRIS).pack(anchor="w", pady=(6, 0))
         extra = getattr(P, "ajustes_extra", None)
         if extra:
             extra(v, ui)
