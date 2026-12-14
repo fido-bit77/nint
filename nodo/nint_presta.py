@@ -216,6 +216,42 @@ def por_trozos(orden: dict | None) -> bool:
                 and isinstance(m.get("url"), str) and capas_de(orden) is not None)
 
 
+def precarga_de(orden: dict | None) -> dict | None:
+    """El campo "precarga" de una orden de préstamo normal: {"manifiesto": {url, sha256}, "capas": [ini, fin)}. Este equipo
+    adelanta esas capas bajándolas él. None si no viene, no es válido o la orden ya es por trozos."""
+    p = isinstance(orden, dict) and not orden.get("manifiesto") and orden.get("precarga")
+    return p if isinstance(p, dict) and por_trozos(p) and p["capas"][1] > p["capas"][0] else None
+
+
+def precargar(d: Path, config: Path, pre: dict, cache: Path, fin: dict, abrir=None):
+    """Baja las capas de pre a la caché del trozo mientras este equipo ya presta. Nunca estorba: si falla, quien dirige
+    manda lo que falte, como siempre."""
+    try:
+        import nint_trozos as nt
+        man, capas = leer_manifiesto(pre, d), capas_de(pre)
+        pesos = nt.de_trozo_real(man, capas)
+        esta = lambda t: (cache / t["f"]).exists() and (cache / t["f"]).stat().st_size == t["b"]
+        falta = sum(t["b"] for t in pesos if not esta(t)) / 2 ** 30
+        if not falta:
+            return
+        if disco_libre_gb(cache) < falta + MARGEN_DISCO_GB:
+            registrar(d, f"descarga directa: faltan {falta:.1f} GB y queda poco disco; las manda quien dirige"); return
+
+        def seguir():
+            if fin["ya"]:
+                raise RuntimeError("apagado")
+            b = motivo_bateria(_dir(config))
+            if b or (_dir(config) / "pausa").exists():
+                raise RuntimeError(b or "en pausa")
+        registrar(d, f"descarga directa: baja él las capas {capas[0]}-{capas[1] - 1} ({falta:.1f} GB)")
+        t0 = ahora()
+        n = bajar_por_trozos(d, "presta", man, pesos, esta,
+                             lambda ab: nt.preparar_cache_real(man, capas, cache, abrir=ab, seguir=seguir), seguir, abrir=abrir)
+        registrar(d, f"descarga directa: lista, {n / 2 ** 30:.2f} GB en {ahora() - t0:.0f} s")
+    except Exception as exc:
+        registrar(d, f"descarga directa: {type(exc).__name__}: {exc}; las capas las manda quien dirige")
+
+
 def leer_manifiesto(orden: dict, d: Path, abrir=None) -> dict:
     """Baja (una vez) el manifiesto de trozos que fija la orden y lo comprueba: sha256 fijado por la red,
     formato válido y GGUF solo de Hugging Face u Ollama. Se guarda en datos/presta/trozos/<sha256>.json."""
@@ -501,6 +537,12 @@ def ssh_exe() -> str | None:
     return shutil.which("ssh")
 
 
+def opcion_hosts(kh: Path) -> str:
+    """Con espacios en la ruta (en el Mac, «Application Support») ssh la parte en varios ficheros si no va entre
+    comillas: no reconoce el servidor y el túnel no se abre nunca."""
+    return f'UserKnownHostsFile="{kh}"' if " " in str(kh) else f"UserKnownHostsFile={kh}"
+
+
 def puerto_libre() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -513,6 +555,34 @@ def podar_cache(cache: Path, max_gb: float):
     total = sum(p.stat().st_size for p in fs)
     while fs and total > max_gb * 2 ** 30:
         p = fs.pop(0); total -= p.stat().st_size; p.unlink(missing_ok=True)
+
+
+def despierto(pid: int):
+    """Mac: mientras viva el proceso pid (el que presta), el equipo enchufado no se duerme solo; si se durmiera, quien dirige
+    perdería sus capas a media carga. caffeinate -s solo vale con corriente: con batería, o al cerrar la tapa, se duerme como
+    siempre. Se apaga solo con pid. No cambia ningún ajuste del dueño."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        return subprocess.Popen(["/usr/bin/caffeinate", "-s", "-w", str(pid)], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return None
+
+
+def mantener_despierto(d: Path, pid: int):
+    """despierto(pid), una sola vez por préstamo. Se llama también en cada ciclo: así vale para un préstamo que ya
+    estaba en marcha cuando llegó este código, sin pararlo."""
+    f = d / "despierto.pid"
+    try:
+        de, c = map(int, f.read_text().split())
+        if de == pid and _vivo(c):
+            return
+    except (OSError, ValueError):
+        pass
+    p = despierto(pid)
+    if p:
+        f.write_text(f"{pid} {p.pid}")
 
 
 # ---------- proceso de fondo ----------
@@ -606,6 +676,8 @@ def revisar(config: Path, url_ordenes: str = URL_ORDENES):
             else:
                 poner_estado(d, prestando=False, motivo=motivo)
             return
+        if vivo:
+            mantener_despierto(d, pid_fondo(d))
         if not vivo:
             if papel == "coordinar":
                 registrar(d, f"la red pide a este equipo coordinar {orden['modelo']['nombre']} con {len(trozos_de(orden))} trozos")
@@ -688,82 +760,6 @@ def vigia(config: Path, url_ordenes: str = URL_ORDENES, abrir=None) -> str:
         return "sin_red"
 
 
-def datos_papel(o: dict, pub: str) -> dict | None:
-    """Lo que este equipo firmaría con la orden vigente: para qué coordinador, qué modelo y cuánta memoria.
-    None si la orden no tiene un coordinador que use el trozo de este equipo."""
-    orden = mi_orden(o, pub)
-    if orden is None or es_coordinador(orden):
-        return None
-    puerto = int(orden["puerto"])
-    for coord, c in sorted((o.get("prestamistas") or {}).items()):
-        if not es_coordinador(c) or mi_orden(o, coord) is None:
-            continue
-        gb = dict(trozos_de(c)).get(puerto)
-        if gb is None or int(gb) < 1:
-            continue
-        sh = [p["sha256"] for p in partes_modelo(c["modelo"])]
-        import hashlib   # como nint_auditoria_partida.modelo_de_orden
-        pesos = sh[0] if len(sh) == 1 else hashlib.sha256(":".join(sh).encode()).hexdigest()
-        return {"coordinador": coord, "pesos_sha256": pesos, "memoria_gb": int(gb),
-                "memoria_coordinador_gb": int(c.get("memoria_local_gb", 0)),
-                "hasta": int(min(float(orden["hasta"]), float(c["hasta"])))}
-    return None
-
-
-def firmar_papel(config: Path, o: dict, url: str | None = None, abrir=None) -> str:
-    """Papel de préstamo (nint_prestamo.py): lo firma este nodo y lo sube al buzón mientras presta, y otra vez
-    solo si cambia el coordinador, el modelo, la memoria o el plazo. Solo en una red que pague el modelo
-    partido ("pago_partido" en /v1/red). Si el envío falla se reintenta con el MISMO papel, sin adelantar ni
-    atrasar la hora. Devuelve "no_paga", "nada", "igual", "enviado" o "reintentar"; nunca lanza excepciones."""
-    d = _d(Path(config))
-    try:
-        from nint_nodo import cargar_clave, publica
-        import nint_prestamo as pr
-        url = (url or URL_ORDENES.split("/descargas/")[0]).rstrip("/")
-        if abrir is None:
-            try:
-                import nint_motor as mo
-                ctx = mo._ctx()
-            except ImportError:
-                import ssl; ctx = ssl.create_default_context()
-            abrir = lambda req: urllib.request.urlopen(req, timeout=30, context=ctx)
-        clave = cargar_clave(_dir(Path(config)) / "clave.pem")
-        que = datos_papel(o, publica(clave))
-        if que is None:
-            return "nada"
-        f = d / "papel.json"
-        try:
-            g = json.loads(f.read_text())
-        except (OSError, ValueError):
-            g = {}
-        if g.get("que") == que and g.get("enviado"):
-            return "igual"
-        with abrir(urllib.request.Request(url + "/v1/red", headers={"User-Agent": "nint-nodo"})) as r:
-            red = json.loads(r.read())
-        if red.get("pago_partido") is not True:
-            return "no_paga"
-        if g.get("que") != que or g.get("papel", {}).get("red") != red["network"]:
-            t = int(ahora())
-            if que["hasta"] <= t:
-                return "nada"
-            g = {"que": que, "papel": pr.papel(clave, red["network"], que["coordinador"], que["pesos_sha256"],
-                                               que["memoria_gb"], que["memoria_coordinador_gb"], t, que["hasta"])}
-            f.write_text(json.dumps(g))
-        with abrir(urllib.request.Request(url + "/v1/registros", data=json.dumps(g["papel"], ensure_ascii=False).encode(),
-                                          headers={"Content-Type": "application/x-ndjson", "User-Agent": "nint-nodo"})) as r:
-            res = json.loads(r.read())
-        if res.get("guardados", 0) + res.get("repetidos", 0) < 1:
-            registrar(d, "el buzón no aceptó el papel del préstamo; se reintenta")
-            return "reintentar"
-        g["enviado"] = True
-        f.write_text(json.dumps(g))
-        registrar(d, f"papel del préstamo firmado y enviado: {que['memoria_gb']} GB")
-        return "enviado"
-    except Exception as exc:
-        registrar(d, f"papel del préstamo: {type(exc).__name__}: {exc}; se reintenta")
-        return "reintentar"
-
-
 def servir(config: Path, url_ordenes: str = URL_ORDENES):
     d = _d(config)
     (d / "fondo.pid").write_text(str(os.getpid()))
@@ -822,15 +818,30 @@ def servir(config: Path, url_ordenes: str = URL_ORDENES):
                 if b or (_dir(config) / "pausa").exists():
                     raise RuntimeError(b or "en pausa")
             t0 = ahora()
-            n = nt.preparar_cache(man, capas, cache / "rpc", seguir=seguir_bajada,
-                                  aviso=lambda s: poner_estado(d, motivo=f"bajando su trozo: {s}"))
+            def en_cache(t):
+                f = cache / "rpc" / nt.huella_hueco(man["pesos_sha256"], t["n"], t["b"])
+                return f.exists() and f.stat().st_size == t["b"]
+            n = bajar_por_trozos(d, "presta", man, nt.de_trozo(man, capas), en_cache,
+                                 lambda abrir: nt.preparar_cache(man, capas, cache / "rpc", abrir=abrir, seguir=seguir_bajada,
+                                                                 aviso=lambda s: poner_estado(d, motivo=f"bajando su trozo: {s}")),
+                                 seguir_bajada)
             registrar(d, f"trozo listo: capas {capas[0]}-{capas[1] - 1}, {n / 2 ** 30:.2f} GB bajados en {ahora() - t0:.0f} s")
         else:
             podar_cache(cache / "rpc", float(o.get("cache_max_gb", 30)))
         local = puerto_libre()
         env = dict(os.environ, LLAMA_CACHE=str(cache))
-        fallos, ultima_lectura, papel_desde = 0, ahora(), 0
+        fallos, ultima_lectura = 0, ahora()
+        hilo = {"pre": None, "h": None}
+
+        def adelantar(ord_):
+            pre = precarga_de(ord_)
+            if pre and pre != hilo["pre"] and not (hilo["h"] and hilo["h"].is_alive()):
+                import threading
+                hilo["pre"], hilo["h"] = pre, threading.Thread(target=precargar, args=(d, Path(config), pre, cache / "rpc", fin), daemon=True)
+                hilo["h"].start()
+        adelantar(orden)
         poner_estado(d, prestando=True, desde=int(ahora()), puerto=int(orden["puerto"]), motivo="")
+        mantener_despierto(d, os.getpid())
         while not fin["ya"]:
             if procs["rpc"] is None or procs["rpc"].poll() is not None:
                 if procs["rpc"] is not None:
@@ -848,7 +859,7 @@ def servir(config: Path, url_ordenes: str = URL_ORDENES):
                 procs["ssh"] = subprocess.Popen(
                     [ssh, "-N", "-T", "-p", str(int(s.get("puerto", 22))), "-i", str(llave),
                      "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
-                     "-o", f"UserKnownHostsFile={kh}", "-o", "GlobalKnownHostsFile=" + os.devnull,
+                     "-o", opcion_hosts(kh), "-o", "GlobalKnownHostsFile=" + os.devnull,
                      "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
                      "-o", "ConnectTimeout=30", "-R", f"127.0.0.1:{int(orden['puerto'])}:127.0.0.1:{local}",
                      f"{s['usuario']}@{s['host']}"],
@@ -872,34 +883,226 @@ def servir(config: Path, url_ordenes: str = URL_ORDENES):
                 o2 = leer_ordenes(url_ordenes)
                 if o2 is not None and not mi_orden(o2, pub):
                     registrar(d, "la red ya no pide memoria a este equipo"); break
-                o = o2 or o      # plazo renovado o reparto nuevo: pide papel nuevo
+                adelantar(mi_orden(o2, pub) if o2 is not None else None)
                 if procs["ssh"] and procs["ssh"].poll() is None and procs["rpc"].poll() is None:
                     fallos = 0
-            # Presta de verdad (trozo y túnel vivos desde hace un minuto): firma el papel para cobrar.
-            if all(p and p.poll() is None for p in procs.values()) and ahora() >= papel_desde:
-                papel_desde = ahora() + (REVISAR_CADA if firmar_papel(config, o, url_ordenes.split("/descargas/")[0]) != "enviado" else 0)
             poner_estado(d, prestando=True)
     except Exception as exc:
         registrar(d, f"servir: {type(exc).__name__}: {exc}")
     finally:
+        fin["ya"] = True
         matar("ssh"); matar("rpc")
         if pid_fondo(d) == os.getpid():
             (d / "fondo.pid").unlink(missing_ok=True)
         poner_estado(d, prestando=False)
 
 
+# ---------- avance de la descarga ----------
+
+REINTENTOS = 5              # cortes de red seguidos que se reintentan sin cerrar el proceso
+ESPERA_CORTE = 10           # s de espera tras el primer corte (crece con cada corte seguido)
+ESCRIBIR_CADA = 15          # s: cada cuánto se apunta el avance en disco
+
+
+def codigo_error(exc) -> str:
+    """Una palabra fija por tipo de fallo: el texto del error puede llevar rutas o direcciones y no sale de aquí."""
+    import http.client, ssl
+    t = str(exc)
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"http_{int(exc.code)}"
+    causa = getattr(exc, "reason", None) if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(causa, TimeoutError):
+        return "tiempo_agotado"
+    if isinstance(causa, socket.gaierror):
+        return "sin_dns"
+    if isinstance(causa, ssl.SSLCertVerificationError):
+        return "certificado"
+    if isinstance(exc, (urllib.error.URLError, ConnectionError, http.client.HTTPException, ssl.SSLError)) or "descarga cortada" in t:
+        return "conexion_cortada"
+    if "poco disco" in t or getattr(exc, "errno", None) == 28:
+        return "poco_disco"
+    if "en pausa" in t:
+        return "en_pausa"
+    if "bater" in t:
+        return "bateria"
+    if "apagado" in t:
+        return "apagado"
+    if "cuadra" in t or "sha256" in t:
+        return "no_cuadra"
+    if "Range" in t:
+        return "sin_rango"
+    if isinstance(exc, OSError):
+        return "disco"
+    return "otro"
+
+
+def es_corte(exc) -> bool:
+    """¿Es un corte de red pasajero? Esos se reintentan en el sitio; pausa, batería, disco o huella, no."""
+    c = codigo_error(exc)
+    return c in ("tiempo_agotado", "sin_dns", "conexion_cortada", "http_408", "http_429") or c.startswith("http_5")
+
+
+class Avance:
+    """Cuánto lleva la descarga, en presta/descarga.json. No manda nada: nint_nodo.py lo copia en los registros
+    que el nodo ya sube en cada ronda. Solo números y códigos fijos: ni IP, ni rutas, ni textos de error."""
+
+    def __init__(self, d: Path, papel: str, modelo: str, partes: list):
+        """partes: [(total, ya)] en bytes, una por fichero del modelo."""
+        self.f = d / "descarga.json"
+        try:
+            e = json.loads(self.f.read_text())
+            if e["papel"] != papel or e["modelo"] != modelo[:16] or [p["total"] for p in e["partes"]] != [t for t, _ in partes]:
+                e = None
+        except (OSError, ValueError, KeyError, TypeError):
+            e = None
+        self.e = e or {"papel": papel, "modelo": modelo[:16], "recibidos": 0, "segundos": 0, "arranques": 0, "error": None,
+                       "partes": [{"total": t, "bytes": 0, "reintentos": 0, "de_cero": 0} for t, _ in partes]}
+        self.e["arranques"] += 1          # cuántas veces ha empezado o seguido el proceso con esta descarga
+        self.e["estado"] = "bajando"
+        for p, (_, ya) in zip(self.e["partes"], partes):
+            p["bytes"] = ya
+        self.t = self.escrito = ahora()
+        self.guardar()
+
+    def guardar(self):
+        n = ahora()
+        self.e["segundos"] = round(self.e["segundos"] + max(0, n - self.t), 1)
+        self.t = self.escrito = n
+        s = self.e["segundos"]
+        self.e["mbps"] = round(self.e["recibidos"] * 8 / 1e6 / s, 2) if s >= 1 else 0
+        self.e["hora"] = int(n)
+        try:
+            tmp = self.f.with_suffix(".tmp"); tmp.write_text(json.dumps(self.e)); tmp.replace(self.f)
+        except OSError:
+            pass                          # el aviso nunca para la descarga
+
+    def mas(self, i: int, n: int):
+        p = self.e["partes"][i]
+        p["bytes"] = min(p["total"], p["bytes"] + n)
+        self.e["recibidos"] += n
+        if ahora() - self.escrito >= ESCRIBIR_CADA:
+            self.guardar()
+
+    def poner(self, i: int, ya: int):
+        self.e["partes"][i]["bytes"] = ya
+
+    def de_cero(self, i: int):
+        self.e["partes"][i].update(bytes=0, de_cero=self.e["partes"][i]["de_cero"] + 1)
+        self.guardar()
+
+    def corte(self, i: int, exc):
+        self.e["partes"][i]["reintentos"] += 1
+        self.fallo(exc, "bajando")
+
+    def fallo(self, exc, estado: str = "parada"):
+        self.e["error"] = {"codigo": codigo_error(exc), "hora": int(ahora())}
+        self.e["estado"] = estado
+        self.guardar()
+
+    def lista(self):
+        for p in self.e["partes"]:
+            p["bytes"] = p["total"]
+        self.e["estado"] = "lista"
+        self.guardar()
+
+
+class _Contada:
+    """Respuesta HTTP que va sumando al avance lo que se lee de ella."""
+
+    def __init__(self, r, sumar):
+        self.r, self.sumar, self.status = r, sumar, getattr(r, "status", 206)
+
+    def __enter__(self):
+        self.r.__enter__(); return self
+
+    def __exit__(self, *a):
+        return self.r.__exit__(*a)
+
+    def read(self, *a):
+        b = self.r.read(*a); self.sumar(len(b)); return b
+
+
+def esperar_corte(seguidos: int, seguir=lambda: None):
+    """Espera creciente tras un corte, mirando cada segundo si hay que parar."""
+    fin = ahora() + ESPERA_CORTE * seguidos
+    while ahora() < fin:
+        m = seguir()
+        if m:
+            raise RuntimeError(f"descarga en espera: {m}")
+        time.sleep(min(1, max(0, fin - ahora())))
+
+
+def avance_partes(d: Path, papel: str, m: dict, md: Path) -> Avance:
+    """Avance de un modelo entero: lo que ya hay en disco de cada fichero."""
+    def ya(p, final, parte):
+        f = final if final.exists() else parte
+        return min(p["tamaño"], f.stat().st_size) if f.exists() else 0
+    return Avance(d, papel, id_modelo(m), [(p["tamaño"], ya(p, f, pt)) for p, f, pt in rutas_modelo(m, md)])
+
+
+def bajar_por_trozos(d: Path, papel: str, man: dict, pesos: list, tiene, bajar, seguir, abrir=None):
+    """Llama a bajar(abrir) (nint_trozos: ya reanuda lo comprobado) contando los bytes de cada fichero del modelo y
+    reintentando los cortes de red. pesos: los que necesita este equipo; tiene(t): ¿ya está bajado y comprobado?
+    seguir() lanza un error si hay que parar."""
+    n = len(man["partes"])
+
+    def cuenta(filtro):
+        c = [0] * n
+        for t in pesos:
+            if filtro(t):
+                c[t["p"]] += t["b"]
+        return c
+    totales = cuenta(lambda t: True)
+    av = Avance(d, papel, man["pesos_sha256"], list(zip(totales, cuenta(tiene))))
+    indice = {p["gguf_url"]: i for i, p in enumerate(man["partes"])}
+    base, actual = abrir or urllib.request.urlopen, {"i": 0}
+
+    def contar(req, **kw):
+        actual["i"] = i = indice.get(req.full_url, 0)
+        return _Contada(base(req, **kw), lambda k: av.mas(i, k))
+    seguidos = 0
+    while True:
+        antes = sum(cuenta(tiene))
+        try:
+            r = bajar(contar)
+            av.lista()
+            return r
+        except Exception as exc:
+            hechos = cuenta(tiene)
+            for i, b in enumerate(hechos):
+                av.poner(i, b)            # un peso a medias se vuelve a bajar entero
+            seguidos = 1 if sum(hechos) > antes else seguidos + 1
+            if not es_corte(exc) or seguidos > REINTENTOS:
+                av.fallo(exc)
+                raise
+            av.corte(actual["i"], exc)
+        try:
+            esperar_corte(seguidos, seguir)
+        except Exception as exc:
+            av.fallo(exc)
+            raise
+
+
 # ---------- coordinador: modelo entero en este equipo, capas en los trozos ----------
 
-def bajar_modelo(m: dict, md: Path, seguir=lambda: None, abrir=None, max_mbps: float = 0) -> Path:
+def bajar_modelo(m: dict, md: Path, seguir=lambda: None, abrir=None, max_mbps: float = 0, avance=None) -> Path:
     """Baja el modelo (cada fichero suyo, ver rutas_modelo) y devuelve el que se le pasa a llama-server
     (el único, o la primera parte)."""
     rutas = rutas_modelo(m, md)
-    for p, final, parte in rutas:
-        bajar_fichero(p, final, parte, md, seguir, abrir, max_mbps)
+    try:
+        for i, (p, final, parte) in enumerate(rutas):
+            bajar_fichero(p, final, parte, md, seguir, abrir, max_mbps, avance, i)
+    except Exception as exc:
+        if avance:
+            avance.fallo(exc)
+        raise
+    if avance:
+        avance.lista()
     return rutas[0][1]
 
 
-def bajar_fichero(m: dict, final: Path, parte: Path, md: Path, seguir=lambda: None, abrir=None, max_mbps: float = 0) -> Path:
+def bajar_fichero(m: dict, final: Path, parte: Path, md: Path, seguir=lambda: None, abrir=None, max_mbps: float = 0,
+                  avance=None, i: int = 0) -> Path:
     """Baja un GGUF (m: "gguf_url", "sha256", "tamaño") por partes a `parte`, reanudando donde quedó
     (cabecera Range), y lo deja como `final` solo si el sha256 y el tamaño cuadran. seguir() devuelve un
     motivo para dejarlo (pausa, batería…) o None. Si el servidor no admite Range, empieza de cero."""
@@ -921,6 +1124,7 @@ def bajar_fichero(m: dict, final: Path, parte: Path, md: Path, seguir=lambda: No
         except ImportError:
             import ssl; ctx = ssl.create_default_context()
         abrir = lambda req: urllib.request.urlopen(req, timeout=60, context=ctx)
+    seguidos = 0
     while ya < m["tamaño"]:
         motivo = seguir()
         if motivo:
@@ -930,23 +1134,44 @@ def bajar_fichero(m: dict, final: Path, parte: Path, md: Path, seguir=lambda: No
         inicio, fin = ya, min(ya + PARTE, m["tamaño"]) - 1
         req = urllib.request.Request(m["gguf_url"], headers={"User-Agent": "nint-nodo", "Range": f"bytes={ya}-{fin}"})
         t0 = time.time()
-        with abrir(req) as r:
-            if getattr(r, "status", 206) == 200 and ya:   # sin Range: se empieza de nuevo
-                parte.unlink(missing_ok=True); ya = 0; h = hashlib.sha256()
-                continue
-            with open(parte, "ab") as f:
-                for b in iter(lambda: r.read(2 ** 20), b""):
-                    if ya + len(b) > m["tamaño"]:
-                        raise RuntimeError("el servidor manda más bytes que el tamaño fijado")
-                    f.write(b); h.update(b); ya += len(b)
-                    if getattr(r, "status", 206) == 206 and ya > fin:
-                        break
+        try:
+            with abrir(req) as r:
+                if getattr(r, "status", 206) == 200 and ya:   # sin Range: se empieza de nuevo
+                    parte.unlink(missing_ok=True); ya = 0; h = hashlib.sha256()
+                    if avance:
+                        avance.de_cero(i)
+                    continue
+                with open(parte, "ab") as f:
+                    for b in iter(lambda: r.read(2 ** 20), b""):
+                        if ya + len(b) > m["tamaño"]:
+                            raise RuntimeError("el servidor manda más bytes que el tamaño fijado")
+                        f.write(b); h.update(b); ya += len(b)
+                        if avance:
+                            avance.mas(i, len(b))
+                        if getattr(r, "status", 206) == 206 and ya > fin:
+                            break
+            if ya == inicio:
+                raise ConnectionError("descarga cortada: respuesta vacía")
+            seguidos = 0
+            if avance and ya <= fin:      # cerraron antes de tiempo: se pide el resto enseguida
+                avance.corte(i, ConnectionError("descarga cortada"))
+        except Exception as exc:
+            # Corte de red: se sigue desde el mismo byte sin cerrar el proceso (cerrarlo obliga a releer lo bajado).
+            seguidos = 1 if ya > inicio else seguidos + 1
+            if not es_corte(exc) or seguidos > REINTENTOS:
+                raise
+            if avance:
+                avance.corte(i, exc)
+            esperar_corte(seguidos, seguir)
+            continue
         if max_mbps > 0:   # no comerse la conexión del dueño
             espera = (ya - inicio) * 8 / (max_mbps * 1e6) - (time.time() - t0)
             if espera > 0:
                 time.sleep(min(espera, 60))
     if h.hexdigest() != m["sha256"]:
         parte.unlink(missing_ok=True)
+        if avance:
+            avance.de_cero(i)
         raise RuntimeError("el modelo bajado no tiene el sha256 fijado: se borra y se vuelve a empezar")
     parte.replace(final)
     return final
@@ -1112,12 +1337,26 @@ def coordinar(config: Path, url_ordenes: str = URL_ORDENES, orden_fija: dict | N
                 r = seguir()
                 if r:
                     raise RuntimeError(r)
-            gguf = nt.preparar_hueco(man, capas_de(orden), md / "trozos", seguir=seguir_bajada,
-                                     aviso=lambda s: poner_estado(d, motivo=f"bajando su parte del modelo: {s}"))
+            hecho_f = nt.rutas_hueco(man, md / "trozos")[0].with_suffix(".hecho")
+            hecho = {"t": None, "s": set()}
+
+            def en_hueco(t):
+                try:
+                    mt = hecho_f.stat().st_mtime_ns
+                    if mt != hecho["t"]:
+                        hecho.update(s=set(json.loads(hecho_f.read_text())), t=mt)
+                except (OSError, ValueError):
+                    return False
+                return f"{t['p']}:{t['n']}" in hecho["s"]
+            gguf = bajar_por_trozos(d, "coordinador", man, nt.propios(man, capas_de(orden)), en_hueco,
+                                    lambda abrir: nt.preparar_hueco(man, capas_de(orden), md / "trozos", abrir=abrir, seguir=seguir_bajada,
+                                                                    aviso=lambda s: poner_estado(d, motivo=f"bajando su parte del modelo: {s}")),
+                                    seguir_bajada)
             registrar(d, f"modelo {m['nombre']} por trozos: {nt.bytes_coordinador(man, capas_de(orden)) / 2 ** 30:.1f} GB en este equipo "
                          f"de {tamaño_modelo(m) / 2 ** 30:.1f} GB ({ahora() - t0:.0f} s)")
         else:
-            gguf = bajar_modelo(m, md, seguir, max_mbps=float(orden.get("max_mbps", 0)))
+            gguf = bajar_modelo(m, md, seguir, max_mbps=float(orden.get("max_mbps", 0)),
+                                avance=avance_partes(d, "coordinador", m, md))
         if man is None and not (md / f"{id_modelo(m)}.ok").exists():   # los ficheros pueden venir de antes: se comprueban una vez
             for p, final, _ in rutas_modelo(m, md):
                 if final.stat().st_size != p["tamaño"] or sha256_fichero(final) != p["sha256"]:
@@ -1149,7 +1388,7 @@ def coordinar(config: Path, url_ordenes: str = URL_ORDENES, orden_fija: dict | N
                 fw += ["-L", f"127.0.0.1:{l}:127.0.0.1:{p}"]
             procs["ssh"] = subprocess.Popen(
                 [ssh, "-N", "-T", "-p", str(hp), "-i", str(llave), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-                 "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={kh}", "-o", "GlobalKnownHostsFile=" + os.devnull,
+                 "-o", "StrictHostKeyChecking=yes", "-o", opcion_hosts(kh), "-o", "GlobalKnownHostsFile=" + os.devnull,
                  "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
                  "-o", "ConnectTimeout=30", *fw, f"{s.get('usuario_coordinador', USUARIO_COORD)}@{s['host']}"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(d / "tunel.log", "ab"))
@@ -1165,7 +1404,7 @@ def coordinar(config: Path, url_ordenes: str = URL_ORDENES, orden_fija: dict | N
             args, nombres, partes = args_trozos(llama, orden, locales, vivos, trozos, man["capas"])
             puerto = puerto_libre()
             args = [str(llama), "-m", str(gguf), "--host", "127.0.0.1", "--port", str(puerto),
-                    "-c", str(int(orden.get("contexto", 4096))), "-np", "1", "--no-webui", "-ngl", "999"] + args
+                    "-c", str(int(orden.get("contexto", 4096))), "-np", "1", "--no-webui", *SIN_GUARDAR, "-ngl", "999"] + args
         local_gb = float(orden.get("memoria_local_gb", 0))
         rpc_mem = {f"127.0.0.1:{locales[p]}": mem for p, mem in vivos}
         total = sum(rpc_mem.values()) + local_gb
@@ -1194,7 +1433,7 @@ def coordinar(config: Path, url_ordenes: str = URL_ORDENES, orden_fija: dict | N
                 raise RuntimeError(f"llama-server no ve los trozos: {devs}")
             puerto = puerto_libre()
             args = [str(llama), "-m", str(gguf), "--host", "127.0.0.1", "--port", str(puerto),
-                    "-c", str(int(orden.get("contexto", 4096))), "-np", "1", "--no-webui",
+                    "-c", str(int(orden.get("contexto", 4096))), "-np", "1", "--no-webui", *SIN_GUARDAR,
                     "-ngl", "999", "--rpc", ",".join(rpc), "-dev", ",".join(nombres), "-ts", ",".join(f"{x:g}" for x in partes)]
         registrar(d, "llama-server partido: " + " ".join(args[3:]))
         procs["llama"] = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=open(d / "coordinador.log", "ab"),
@@ -1258,39 +1497,50 @@ def coordinar(config: Path, url_ordenes: str = URL_ORDENES, orden_fija: dict | N
         poner_estado(d, prestando=False, listo=False)
 
 
+# Cada prueba es distinta: guardar el estado entre preguntas no sirve, y con el modelo partido viajaría por internet
+# desde cada prestamista.
+SIN_GUARDAR = ["--cache-ram", "0", "--ctx-checkpoints", "0"]
 AUDITORIA = ("nint_auditoria_partida.py", "experimento_controlado.py")
 
 
-def auditor(d: Path, base: str | None = None) -> Path | None:
-    """El auditor del modelo partido: junto a este fichero o, si no, bajado del buzón (/archivos/) y comprobado
-    contra su SHA256SUMS, en d/auditoria-codigo/. None si no se puede (el coordinador sirve igual)."""
+def auditor(d: Path, base: str | None = None, esperas=(20, 40)) -> Path | None:
+    """El auditor del modelo partido: junto a este fichero o, si no, bajado del buzón (/archivos/) a d/auditoria-codigo/. Es
+    código que se ejecuta aquí: solo vale si su huella está en un SHA256SUMS firmado con la llave de código de NINT (la
+    misma que exige la puesta al día) y no más viejo que el último aceptado. Si no, no se ejecuta nada, se apunta y
+    devuelve None (el coordinador sirve igual). Se reintenta por si el buzón está justo cambiando la lista."""
     aqui = Path(__file__).resolve().parent
     if all((aqui / n).exists() for n in AUDITORIA):
         return aqui / AUDITORIA[0]
     import hashlib
-    base = base or URL_ORDENES.split("/descargas/")[0]
-    try:
-        import nint_motor as mo
-        ctx = mo._ctx()
-    except ImportError:
-        import ssl; ctx = ssl.create_default_context()
-    dest = d / "auditoria-codigo"; dest.mkdir(exist_ok=True)
-    try:
-        def bajar(n):
-            req = urllib.request.Request(f"{base}/archivos/{n}", headers={"User-Agent": "nint-nodo"})
-            with urllib.request.urlopen(req, timeout=60, context=ctx) as r:
-                return r.read()
-        sumas = {l.split()[-1].lstrip("*"): l.split()[0] for l in bajar("SHA256SUMS").decode().splitlines() if len(l.split()) == 2}
-        for n in AUDITORIA:
-            x = bajar(n)
-            if hashlib.sha256(x).hexdigest() != sumas.get(n):
-                registrar(d, f"auditoría: {n} del buzón no cuadra con SHA256SUMS; no se audita")
-                return None
-            (dest / n).write_bytes(x)
-        return dest / AUDITORIA[0]
-    except Exception as exc:
-        registrar(d, f"auditoría: no se pudo bajar el auditor ({type(exc).__name__}: {exc})")
-        return None
+    base = (base or URL_ORDENES.split("/descargas/")[0]).rstrip("/")
+    for espera in (*esperas, None):
+        try:
+            import nint_codigo_firmado as F
+            try:
+                import nint_motor as mo
+                ctx = mo._ctx()
+            except ImportError:
+                import ssl; ctx = ssl.create_default_context()
+
+            def pedir(u):
+                req = urllib.request.Request(u, headers={"User-Agent": "nint-nodo"})
+                with urllib.request.urlopen(req, timeout=60, context=ctx) as r:
+                    return r.read()
+            sumas = F.bajar_sumas_firmadas(base, d / "auditoria-serie", pedir=pedir)
+            codigo = {n: pedir(f"{base}/archivos/{n}") for n in AUDITORIA}
+            for n, x in codigo.items():
+                if hashlib.sha256(x).hexdigest() != sumas.get(n):
+                    raise F.FirmaInvalida(f"{n} no cuadra con la lista firmada")
+            dest = d / "auditoria-codigo"; dest.mkdir(exist_ok=True)
+            for n, x in codigo.items():      # solo se escribe cuando los dos están comprobados
+                (dest / n).write_bytes(x)
+            return dest / AUDITORIA[0]
+        except Exception as exc:
+            registrar(d, f"auditoría: no se ejecuta, el auditor no se pudo bajar o comprobar ({type(exc).__name__}: {exc})"
+                         + (f"; se reintenta en {espera} s" if espera else ""))
+            if espera:
+                time.sleep(espera)
+    return None
 
 
 def probar(config: Path, pregunta: str = "Di en una frase qué es la memoria de un ordenador.", n: int = 32) -> dict:
