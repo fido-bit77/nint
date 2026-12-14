@@ -189,6 +189,17 @@ TEXTOS = {
         "waiting_node": "Waiting for your node",
         "sub_waiting_node": "Bring it here from Details → Backup and transfer, with its backup or a code. Changed your mind? Close NINT, open it again and choose «Start a new node».",
         "sub_moved": "This node now runs on another computer, so this one no longer works for it. You can uninstall NINT here, or bring the node back with Details → Backup and transfer.",
+        "upd_review": "Review the changes before updating",
+        "upd_review_note": "NINT will tell you about each update, with what changes and the link to GitHub, and wait until you accept it.\n"
+                            "Meanwhile your node keeps working and earning with its current version for up to {d} days.",
+        "upd_title": "There is a NINT update", "upd_title_sec": "There is a NINT security update",
+        "upd_app": "New app version: {v}", "upd_see": "See the change on GitHub",
+        "upd_until": "Your node keeps working with the current version until {f}. After that it pauses, without losing anything, until you accept.",
+        "upd_until_app": "Your node keeps working as usual while you decide.",
+        "upd_paused": "Your node is paused until you accept the update. You lose nothing: it works again a few minutes after you accept.",
+        "upd_accept": "Accept", "upd_later": "Not now", "upd_accepted": "Accepted. It installs in a few minutes.",
+        "paused_update": "Paused: update waiting for you",
+        "sub_paused_update": "You lose nothing. Accept the update in Settings and it works again in a few minutes.",
         "lang": "ES",
     },
     "es": {
@@ -264,6 +275,17 @@ TEXTOS = {
         "waiting_node": "Esperando tu nodo",
         "sub_waiting_node": "Tráelo desde Detalles → Copia y traspaso, con su copia o con un código. ¿Prefieres empezar uno nuevo? Cierra NINT, ábrelo otra vez y elige «Empezar un nodo nuevo».",
         "sub_moved": "Este nodo funciona ahora en otro equipo, así que este ya no trabaja para él. Puedes desinstalar NINT aquí, o volver a traer el nodo con Detalles → Copia y traspaso.",
+        "upd_review": "Revisar los cambios antes de actualizar",
+        "upd_review_note": "NINT te avisará de cada actualización, con lo que cambia y el enlace a GitHub, y esperará a que la aceptes.\n"
+                            "Mientras tanto tu nodo sigue trabajando y cobrando con su versión hasta {d} días.",
+        "upd_title": "Hay una actualización de NINT", "upd_title_sec": "Hay una actualización de seguridad de NINT",
+        "upd_app": "Versión nueva de la app: {v}", "upd_see": "Ver el cambio en GitHub",
+        "upd_until": "Tu nodo sigue trabajando con la versión actual hasta el {f}. Después se pondrá en pausa, sin perder nada, hasta que aceptes.",
+        "upd_until_app": "Tu nodo sigue trabajando igual mientras decides.",
+        "upd_paused": "Tu nodo está en pausa hasta que aceptes la actualización. No pierdes nada: vuelve a trabajar unos minutos después de aceptar.",
+        "upd_accept": "Aceptar", "upd_later": "Ahora no", "upd_accepted": "Aceptada. Se instala en unos minutos.",
+        "paused_update": "En pausa: falta aceptar la actualización",
+        "sub_paused_update": "No pierdes nada. Acepta la actualización en Ajustes y vuelve a trabajar en unos minutos.",
         "lang": "EN",
     },
 }
@@ -279,7 +301,7 @@ NEGRO, PANEL, BORDE = "#050507", "#111116", "#26262e"
 ORO, ORO_SUAVE, BLANCO, GRIS = "#e9d7a6", "#8a7d5c", "#f2f0ea", "#8d8c93"
 ROJO, VERDE = "#e0796b", "#9fd3a5"
 FASES = ("working", "waiting", "paused", "paused_battery", "starting", "downloading", "error", "signer_only", "moved",
-         "waiting_node")
+         "waiting_node", "paused_update")
 GIRA = ("working", "downloading", "starting", "preparing")
 
 
@@ -544,6 +566,41 @@ def ventana(P):
                            activebackground=NEGRO, activeforeground=BLANCO, font=F(10),
                            command=lambda: (P.poner_ajuste(prestar=var_p.get()), refrescar())).pack(anchor="w", pady=(14, 0))
             etiqueta(v, T("lend_note"), 9, GRIS).pack(anchor="w", pady=(6, 0))
+        if hasattr(P, "actualizacion"):
+            var_r = tk.BooleanVar(value=P.ajustes().get("revisar") is True)
+            tk.Checkbutton(v, text=T("upd_review"), variable=var_r, bg=NEGRO, fg=BLANCO, selectcolor=PANEL,
+                           activebackground=NEGRO, activeforeground=BLANCO, font=F(10),
+                           command=lambda: (P.poner_ajuste(revisar=var_r.get()), refrescar())
+                           ).pack(anchor="w", pady=(14, 0))
+            etiqueta(v, T("upd_review_note").format(d=getattr(P, "PLAZO_DIAS", 14)), 9, GRIS, justify="left").pack(anchor="w", pady=(6, 0))
+            # Lo pendiente de aceptar va aquí, discreto: nunca en la pantalla principal.
+            try:
+                a = P.actualizacion()
+            except Exception as exc:
+                P.log(f"ventana: actualización: {type(exc).__name__}: {exc}"); a = {}
+            if a.get("revisar") and ((a.get("pendiente") and not a.get("aceptada")) or a.get("app")):
+                caja = tk.Frame(v, bg=PANEL, padx=12, pady=10); caja.pack(fill="x", pady=(10, 0))
+                etiqueta(caja, "✦  " + T("upd_title_sec" if a.get("seguridad") else "upd_title"), 10, ORO, "bold").pack(anchor="w")
+                texto = a.get("texto") or ""
+                if a.get("app"):
+                    texto = T("upd_app").format(v=a["app"]) + ("\n" + texto if texto else "")
+                etiqueta(caja, texto, 10, BLANCO, wraplength=560, justify="left").pack(anchor="w", pady=(4, 2))
+                ver = etiqueta(caja, T("upd_see") + "  →", 10, ORO, cursor="hand2"); ver.pack(anchor="w")
+                ver.bind("<Button-1>", lambda _e: webbrowser.open(a.get("enlace") or "https://github.com/nint-node/nint"))
+                lim = a_local(a.get("limite")) if a.get("pendiente") and not a.get("aceptada") else None
+                if a.get("vencido"):
+                    plazo = T("upd_paused")
+                elif lim:
+                    plazo = T("upd_until").format(f=f"{lim.day} {MESES.get(P.ajustes()['idioma'], MESES['en'])[lim.month - 1]}, {lim.strftime('%H:%M')}")
+                else:
+                    plazo = T("upd_until_app")
+                etiqueta(caja, plazo, 9, ROJO if a.get("vencido") else GRIS, wraplength=560, justify="left").pack(anchor="w", pady=(6, 6))
+
+                def aceptar():
+                    P.aceptar_actualizacion()
+                    st["aviso"], st["aviso_hasta"] = T("upd_accepted"), time.time() + 8
+                    caja.destroy()
+                boton(caja, T("upd_accept"), aceptar, primario=True).pack(anchor="w")
         extra = getattr(P, "ajustes_extra", None)
         if extra:
             extra(v, ui)
@@ -759,7 +816,7 @@ def ventana(P):
     # ---- refresco
     def dibujar_anillo(fase: str):
         cv = st["w"]["anillo"]; cv.delete("all")
-        color = {"paused": GRIS, "paused_battery": GRIS, "error": ROJO, "moved": GRIS, "waiting_node": GRIS}.get(fase, ORO)
+        color = {"paused": GRIS, "paused_battery": GRIS, "paused_update": GRIS, "error": ROJO, "moved": GRIS, "waiting_node": GRIS}.get(fase, ORO)
         cx = cy = 66; rr = 48; t = 6
         a = st["angulo"] if fase in GIRA else 90.0
         cv.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, start=a, extent=-316, style="arc", outline=color, width=t)
@@ -786,7 +843,7 @@ def ventana(P):
             h = a_local(e.get("hasta"))
             sub = sub.format(h=h.strftime("%H:%M") if h else "…")
         w["sub"].config(text=sub)
-        w["calma"].config(text="" if fase in ("paused", "error", "moved", "waiting_node") else T("calm"))
+        w["calma"].config(text="" if fase in ("paused", "error", "moved", "waiting_node", "paused_update") else T("calm"))
         if time.time() - st.get("mods_t", 0) > 600:      # la lista de la red cambia sola: se relee cada 10 min
             st["mods"] = [modelo_legible(n) for n in (P.modelos() or [])]; st["mods_t"] = time.time()
         if time.time() - st.get("presta_t", 0) > 30:
