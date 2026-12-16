@@ -18,6 +18,54 @@ from nint_nodo import cargar_clave, firmar, publica, firma_valida   # noqa: E402
 
 
 AJENOS_DIAS = 3   # días de trabajo ajeno que baja un nodo nuevo (las revisiones son de las últimas épocas)
+
+
+def ficha(cfg: dict, d: Path) -> dict:
+    """Qué equipo es: solo números y el tipo de máquina, sin nombres ni rutas. Así la red sabe si puede ayudar con un
+    modelo grande antes de que suba su primer trabajo."""
+    from nint_nodo import _presta, _ram_total, disco_gb
+    pr = _presta(cfg, d).get("presta") or {}
+    return {"ram_gb": round(_ram_total() or 0, 1), "disco_libre_gb": float(disco_gb(d) or 0), "clase": str(cfg.get("clase_hw", ""))[:64],
+            "presta": {"rpc": pr.get("rpc") is True, "llama": pr.get("llama") is True}}
+
+
+def marca_actualizar(f: Path | None) -> dict:
+    """La app va a cerrarse para actualizarse (Windows, desde la 0.1.17): deja <carpeta de nodo.json>/actualizando con
+    {"actualizar_pendiente": true, "desde": <unix>}. Devuelve esos dos campos para la ficha, o {} si no está o no cuadra."""
+    try:
+        m = json.loads(f.read_text()) if f else None
+        desde = m.get("desde") if isinstance(m, dict) else None
+        if m.get("actualizar_pendiente") is True and isinstance(desde, (int, float)) and not isinstance(desde, bool) and 0 < desde < 2 ** 40:
+            return {"actualizar_pendiente": True, "desde": int(desde)}
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {}
+
+
+def mandar_ficha(cfg: dict, d: Path, url: str, clave, mia: str, cada: float = 3500, marca: Path | None = None) -> bool:
+    """Como mucho una vez por hora. Con la marca «actualizando», enseguida (y otra vez cada 5 minutos mientras siga).
+    Nunca rompe el ciclo: un buzón viejo contesta 404 y ya está."""
+    try:
+        f = d / "ficha.json"
+        extra = marca_actualizar(marca)
+        if extra:
+            try:
+                antes = json.loads(f.read_text()).get("desde") if f.exists() else None
+            except ValueError:
+                antes = None
+            if antes == extra["desde"] and 0 <= time.time() - f.stat().st_mtime < 300:
+                return False
+        elif f.exists() and 0 <= time.time() - f.stat().st_mtime < cada and "desde" not in f.read_text():
+            return False                              # (si la última llevaba la marca y ya no está, se manda enseguida)
+        f.write_text(json.dumps({"desde": extra["desde"]}) if extra else "{}")   # también si falla: no insistir en cada ciclo
+        fila = firmar(clave, {"tipo": "ficha", "clave_publica": mia, "equipo": ficha(cfg, d),
+                              "hora": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), **extra})
+        pedir(url + "/v1/ficha", json.dumps(fila).encode(), timeout=20, cabeceras={"X-NINT-Equipo": equipo(d)})
+        return True
+    except Exception:
+        return False
+
+
 CTX = None   # con https: solo se confía en el certificado del buzón que trajo el instalador (buzon.pem)
 
 
@@ -87,7 +135,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=Path, required=True)
     ap.add_argument("--url", required=True)
-    ap.add_argument("orden", choices=("alta", "estado", "sincronizar", "reclamar", "escalar", "tesoreria", "proponer", "votar", "moneda", "generador", "invitado"))
+    ap.add_argument("orden", choices=("alta", "estado", "sincronizar", "reclamar", "escalar", "tesoreria", "proponer", "votar", "moneda", "generador", "invitado", "ficha"))
     ap.add_argument("--cuenta", help="con reclamar: dirección cosmos1… de tu cartera")
     ap.add_argument("--por", help="con invitado: código de quien te invitó (las primeras letras de la clave de su nodo, o su nombre)")
     ap.add_argument("--recibo", help="con escalar: id (sha256) de la respuesta que quieres que vote toda la red")
@@ -140,6 +188,10 @@ def main():
         fila = firmar(clave, {"tipo": "alta", "clave_publica": mia, "clase_hw": cfg.get("clase_hw", ""),
                               "hora": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
         print(pedir(url + "/v1/alta", json.dumps(fila).encode()).decode())
+        mandar_ficha(cfg, d, url, clave, mia, marca=a.config.parent / "actualizando")
+        return
+    if a.orden == "ficha":                          # la app la pide al dejar o quitar la marca «actualizando»
+        print(json.dumps({"mandada": mandar_ficha(cfg, d, url, clave, mia, marca=a.config.parent / "actualizando")}))
         return
     if a.orden == "estado":
         print(pedir(url + f"/v1/alta/{mia}").decode())
@@ -201,7 +253,7 @@ def main():
             if a.candidata:   # la de la máquina: cualquiera puede llevarla a votación, nadie la activa solo
                 info = json.loads(pedir(url + "/v1/generador"))
                 cand = None
-                for _, b in sorted(info.get("bloques", {}).items(), key=lambda x: int(x[0])):
+                for _, b in sorted([*info.get("bloques", {}).items(), *info.get("bloques_2", {}).items(), *info.get("bloques_3", {}).items()], key=lambda x: int(x[0])):
                     cand = b["estado"].get("fase", {}).get("candidata") or cand
                 if not cand:
                     sys.exit("no hay candidata de la máquina en curso (fase 1 o ya votada)")
@@ -256,6 +308,8 @@ def main():
     fijos = set(cfg.get("pares", {})) | set(cfg.get("pares", {}).values())
     pares = {nombre: k for k, nombre in red["nodos"].items() if k != mia and nombre not in fijos and k not in fijos}
     (d / "pares.json").write_text(json.dumps(pares, indent=1))
+    if not a.solo_bajar:
+        mandar_ficha(cfg, d, url, clave, mia, marca=a.config.parent / "actualizando")
     est_p = d / "enlace.json"
     est = json.loads(est_p.read_text()) if est_p.exists() else {"subido": {}}
     traidos, cortes = 0, 0
