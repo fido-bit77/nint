@@ -1,4 +1,4 @@
-"""NINT para la Microsoft Store (Windows 10/11, 64 bits). Versión 0.1.14.
+"""NINT para la Microsoft Store (Windows 10/11, 64 bits). Versión 0.1.17.
 
 Dos modos del mismo programa, los dos sin consola:
   pythonw -m nint_store           ventana: estado del nodo, números, invitación, pausa y ajustes
@@ -38,6 +38,8 @@ corta una carga, prestar o dirigir vuelve a arrancar en 1-2 minutos.
 Novedades de la 0.1.14: lleva los archivos de ia-atacante-2 (nint_generador_ia2, nint_idiomas, nint_dialogos), también
 para el firmante; el nodo dice el idioma del equipo en sus respuestas firmadas y en Ajustes se puede dejar de compartirlo
 ("idioma": "no" en nodo.json).
+Novedades de la 0.1.17: se actualiza sola desde la Store (API oficial, sin ventana) entre ciclos, cuando no presta
+ni dirige un modelo partido; si en 2 h no hay hueco, avisa a la red, deja de aceptar préstamos, suelta el actual y se instala.
 """
 import datetime as dt
 import json
@@ -807,7 +809,7 @@ def marcas_presta():
         DATA.mkdir(parents=True, exist_ok=True)
         a = ajustes()
         for f, si in ((DATA / "pausa", PAUSA.exists()), (DATA / "solo-enchufado", bool(a.get("solo_enchufado"))),
-                      (DATA / "no-prestar", not a.get("prestar", True))):
+                      (DATA / "no-prestar", not a.get("prestar", True) or ACTUALIZANDO.exists())):
             if si:
                 f.touch()
             else:
@@ -843,7 +845,8 @@ def hilo_vigia():
     while True:
         time.sleep(15)
         try:
-            if not (solo_firmante() or PAUSA.exists() or pausa_por_bateria() or esperando_nodo()):
+            if not (solo_firmante() or PAUSA.exists() or pausa_por_bateria() or esperando_nodo()
+                    or ACTUALIZANDO.exists()):
                 vigia_presta()
         except Exception as exc:
             log(f"vigía del préstamo: {type(exc).__name__}: {exc}")
@@ -1090,6 +1093,115 @@ def mirar_version_store():
         poner_estado(store_avisada=nueva["windows"])
 
 
+ACTUALIZANDO = DATA / "actualizando"      # 0.1.17: hay versión nueva y se deja de aceptar préstamos hasta instalarla
+TIENDA_CADA = 6 * 3600                    # s entre consultas a la Store
+TIENDA_PLAZO = 2 * 3600                   # s como mucho esperando un hueco sin prestar ni dirigir
+TIENDA_SOLTAR = 15 * 60                   # s esperando a que el reparto suelte a este equipo tras avisar
+
+
+def _tienda_actualizaciones(instalar: bool):
+    """Pregunta a la Store (Windows.Services.Store, la API oficial) si hay versión nueva de este paquete y, con
+    instalar=True, la baja e instala sin ventana. Windows cierra la app para instalarla; RegisterApplicationRestart
+    (en fondo()) y la tarea de inicio la vuelven a abrir. Devuelve el número de actualizaciones (o el estado)."""
+    import asyncio
+    from winrt.windows.services.store import StoreContext
+
+    async def pedir():
+        ctx = StoreContext.get_default()
+        ups = list(await ctx.get_app_and_optional_store_package_updates_async())
+        if not instalar or not ups:
+            return len(ups)
+        if not ctx.can_silently_download_store_package_updates:
+            return "sin permiso para instalar en silencio"
+        r = await ctx.try_silent_download_and_install_store_package_updates_async(ups)
+        return f"estado {int(r.overall_state)}"
+    return asyncio.run(pedir())
+
+
+def actualizar_desde_tienda():
+    """0.1.17: la Store no actualiza una app abierta, y NINT siempre lo está. Entre ciclos, cada 6 h, se pregunta a la
+    Store; si hay versión nueva se instala en cuanto el equipo no presta ni dirige un modelo partido. Si en 2 h no
+    hay ese hueco, deja de aceptar préstamos (marca «actualizando»), suelta el que tiene y se instala igual."""
+    if os.name != "nt" or VERSION == "dev":
+        return
+    e = leer_estado()
+    pendiente = e.get("tienda_pendiente_desde")
+    if not pendiente and time.time() - float(e.get("tienda_mirada") or 0) < TIENDA_CADA:
+        return
+    poner_estado(tienda_mirada=time.time())
+    n = _tienda_actualizaciones(instalar=False)
+    if not n:
+        if pendiente or ACTUALIZANDO.exists():
+            poner_estado(tienda_pendiente_desde=None); ACTUALIZANDO.unlink(missing_ok=True)
+        return
+    if not pendiente:
+        pendiente = time.time(); poner_estado(tienda_pendiente_desde=pendiente)
+        log("Store: hay una versión nueva; se instala en cuanto el equipo no preste ni dirija")
+    if prestando_ahora(DATA):
+        if time.time() - float(pendiente) < TIENDA_PLAZO:
+            return
+        if not ACTUALIZANDO.exists():
+            # La marca la lee nint_enlace y la manda firmada en la ficha ("actualizar_pendiente", "desde"): el reparto
+            # saca a este equipo de forma planeada, sin contarlo como caída. Se espera a que lo suelte, 15 min como mucho.
+            log("Store: 2 h sin hueco; se avisa a la red y se deja de aceptar préstamos para actualizar")
+            ACTUALIZANDO.write_text(json.dumps({"actualizar_pendiente": True, "desde": int(time.time())}))
+            marcas_presta()
+            try:
+                py(C / "nint_enlace.py", "--config", CONF, "--url", URL, "ficha", timeout=60)
+            except Exception:
+                pass
+        fin = time.time() + TIENDA_SOLTAR
+        while prestando_ahora(DATA) and time.time() < fin:
+            time.sleep(30)
+        if prestando_ahora(DATA):
+            log("Store: la red no soltó el préstamo en 15 min; se para aquí")
+            parar_presta()
+    parar_presta(); parar_motor()                       # que no quede ningún ollama, llama-server ni rpc abierto
+    reabrir_por_si_acaso()
+    log("Store: instalando la versión nueva (Windows cerrará NINT y la volverá a abrir)")
+    log(f"Store: {_tienda_actualizaciones(instalar=True)}")
+
+
+def familia_paquete() -> str | None:
+    """Package Family Name de esta app (p. ej. NINT.NINT_xxxxxxxx), o None si no corre empaquetada."""
+    try:
+        import ctypes
+        n = ctypes.c_uint32(0)
+        ctypes.windll.kernel32.GetCurrentPackageFamilyName(ctypes.byref(n), None)
+        b = ctypes.create_unicode_buffer(n.value)
+        if ctypes.windll.kernel32.GetCurrentPackageFamilyName(ctypes.byref(n), b) == 0:
+            return b.value
+    except Exception:
+        pass
+    return None
+
+
+def reabrir_por_si_acaso(minutos: int = 10):
+    """Por si Windows no la reabre tras instalar: una tarea de un solo uso abre NINT (por su AUMID) dentro de
+    unos minutos. Si para entonces ya está abierta, el fondo nuevo ve que hay otro y sale (PUERTO_UNICO)."""
+    fam = familia_paquete()
+    if not fam:
+        return
+    hora = (dt.datetime.now() + dt.timedelta(minutes=minutos)).strftime("%H:%M")
+    try:
+        subprocess.run(["schtasks", "/Create", "/F", "/SC", "ONCE", "/ST", hora, "/TN", "NINT reabrir",
+                        "/TR", f"explorer.exe shell:AppsFolder\\{fam}!NINT"],
+                       capture_output=True, timeout=30, creationflags=0x08000000)
+    except Exception as exc:
+        log(f"tarea para reabrir: {type(exc).__name__}: {exc}")
+
+
+def reabrir_tras_actualizar():
+    """Que Windows vuelva a abrir el trabajo de fondo después de cerrarlo para instalar una versión (Restart Manager)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.RegisterApplicationRestart("-m nint_store --fondo", 0)
+    except Exception as exc:
+        log(f"RegisterApplicationRestart: {type(exc).__name__}: {exc}")
+
+
 def ciclo():
     if (DATOS / "trasladado.json").exists():           # el nodo funciona ahora en otro equipo (Copia y traspaso)
         parar_presta()
@@ -1172,6 +1284,8 @@ def fondo():
             preparar()
     except Exception as exc:
         log(f"preparar con error: {type(exc).__name__}: {exc}")
+    reabrir_tras_actualizar()
+    ACTUALIZANDO.unlink(missing_ok=True)               # al arrancar (p. ej. tras instalar) se vuelve a prestar
     threading.Thread(target=hilo_firmante, daemon=True).start()
     threading.Thread(target=hilo_vigia, daemon=True).start()
     if solo_firmante():
@@ -1197,6 +1311,10 @@ def fondo():
                 log(f"ciclo con error: {type(exc).__name__}: {exc}")
                 poner_estado(fase="error", error="other", error_detalle=f"{type(exc).__name__}: {exc}"[-300:],
                              ultimo_intento=ahora())
+        try:
+            actualizar_desde_tienda()
+        except Exception as exc:
+            log(f"Store: {type(exc).__name__}: {exc}")
         fin = time.time() + CADA
         while time.time() < fin:
             time.sleep(15)
