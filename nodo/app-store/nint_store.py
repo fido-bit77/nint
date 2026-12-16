@@ -1132,7 +1132,7 @@ def actualizar_desde_tienda():
     n = _tienda_actualizaciones(instalar=False)
     if not n:
         if pendiente or ACTUALIZANDO.exists():
-            poner_estado(tienda_pendiente_desde=None); ACTUALIZANDO.unlink(missing_ok=True)
+            poner_estado(tienda_pendiente_desde=None); quitar_marca_actualizando()
         return
     if not pendiente:
         pendiente = time.time(); poner_estado(tienda_pendiente_desde=pendiente)
@@ -1160,6 +1160,18 @@ def actualizar_desde_tienda():
     reabrir_por_si_acaso()
     log("Store: instalando la versión nueva (Windows cerrará NINT y la volverá a abrir)")
     log(f"Store: {_tienda_actualizaciones(instalar=True)}")
+
+
+def quitar_marca_actualizando():
+    """Borra la marca y, si estaba puesta, manda enseguida la ficha sin ella: hasta que llega, la red no vuelve
+    a contar con este equipo (la marca vale 6 h en el servidor)."""
+    if not ACTUALIZANDO.exists():
+        return
+    ACTUALIZANDO.unlink(missing_ok=True)
+    try:
+        py(C / "nint_enlace.py", "--config", CONF, "--url", URL, "ficha", timeout=60)
+    except Exception:
+        pass
 
 
 def familia_paquete() -> str | None:
@@ -1285,7 +1297,7 @@ def fondo():
     except Exception as exc:
         log(f"preparar con error: {type(exc).__name__}: {exc}")
     reabrir_tras_actualizar()
-    ACTUALIZANDO.unlink(missing_ok=True)               # al arrancar (p. ej. tras instalar) se vuelve a prestar
+    threading.Thread(target=quitar_marca_actualizando, daemon=True).start()   # tras instalar se vuelve a prestar
     threading.Thread(target=hilo_firmante, daemon=True).start()
     threading.Thread(target=hilo_vigia, daemon=True).start()
     if solo_firmante():
