@@ -234,6 +234,7 @@ def manifiesto_valido(m) -> bool:
         for t in m["tensores"]:
             ok = ok and isinstance(t["n"], str) and 0 <= t["p"] < len(m["partes"]) and t["b"] > 0 and len(t["s"]) == 64
             ok = ok and t["o"] + t["b"] <= m["partes"][t["p"]]["tamaño"]
+            ok = ok and ("f" not in t or (isinstance(t["f"], str) and re.fullmatch(r"[0-9a-f]{16}", t["f"])))
         return bool(ok)
     except (KeyError, TypeError):
         return False
@@ -356,6 +357,34 @@ def bajar(m: dict, ts: list, guardar, abrir=None, seguir=lambda: None, aviso=lam
             if f:
                 f.close()
         aviso(f"{hechos / 2 ** 30:.2f} GB bajados")
+    return hechos
+
+
+def de_trozo_real(m: dict, capas: list) -> list:
+    """Pesos de esas capas que se pueden adelantar cuando quien dirige tiene el GGUF entero: los grandes con "f", la
+    huella FNV-1a de sus bytes reales (la pone huellas_reales.py en el manifiesto)."""
+    return [t for t in de_trozo(m, capas) if t.get("f")]
+
+
+def preparar_cache_real(m: dict, capas: list, cache: Path, abrir=None, seguir=lambda: None, aviso=lambda s: None) -> int:
+    """Como preparar_cache, pero con el nombre que llama.cpp da a los bytes reales: quien dirige, con su GGUF entero,
+    pregunta «¿tienes la huella X?» y no los manda. Cada peso se comprueba con su sha256 antes de ponerle el nombre.
+    Se mira otra vez antes de cada grupo: lo que quien dirige mandó mientras tanto ya no se baja."""
+    cache.mkdir(parents=True, exist_ok=True)
+    esta = lambda t: (cache / t["f"]).exists() and (cache / t["f"]).stat().st_size == t["b"]
+
+    def guardar(t, tmp):
+        if tmp is None:
+            return str(cache / t["f"]) + ".parte"
+        os.replace(tmp, cache / t["f"])
+    # de atrás adelante: quien dirige manda las capas en orden, así no bajan los dos lo mismo a la vez
+    hechos = 0
+    for g in reversed(grupos(de_trozo_real(m, capas))):
+        falta = [t for t in g if not esta(t)]
+        if falta:
+            seguir()
+            hechos += bajar(m, falta, guardar, abrir, seguir)
+            aviso(f"{hechos / 2 ** 30:.2f} GB bajados")
     return hechos
 
 
