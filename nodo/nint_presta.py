@@ -549,10 +549,67 @@ def puerto_libre() -> int:
         return s.getsockname()[1]
 
 
-def podar_cache(cache: Path, max_gb: float):
+LIBRO_CACHE = ".buenas.json"
+
+
+def libro_cache(cache: Path) -> set:
+    """Nombres de la caché que este equipo bajó y comprobó con su sha256 (modo por trozos)."""
+    try:
+        return set(json.loads((cache / LIBRO_CACHE).read_text()))
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def apuntar_cache(cache: Path, nombres) -> None:
+    hay = {p.name for p in cache.iterdir()} if cache.exists() else set()
+    nuevo = sorted((libro_cache(cache) | set(nombres)) & hay)
+    tmp = cache / (LIBRO_CACHE + ".tmp"); tmp.write_text(json.dumps(nuevo)); os.replace(tmp, cache / LIBRO_CACHE)
+
+
+def asegurar_propios(man: dict, capas: list, cache: Path) -> int:
+    """Antes de bajar: las de su parte que ya están en la caché pero no en el libro se comprueban con su sha256 (las que no
+    cuadran se borran y se vuelven a bajar). Devuelve cuántas se dieron por buenas."""
+    import nint_trozos as nt
+    buenas, ok = libro_cache(cache), []
+    for n, x in nt.esperados(man, capas).items():
+        f = cache / n
+        if not f.exists() or n in buenas:
+            continue
+        if f.stat().st_size == x["b"] and sha256_fichero(f) == x["s"]:
+            ok.append(n)
+        else:
+            f.unlink(missing_ok=True)
+    if ok:
+        apuntar_cache(cache, ok)
+    return len(ok)
+
+
+def raros_cache(man: dict, capas: list, cache: Path) -> list:
+    """Como nint_trozos.limpiar_cache, pero sin borrar lo bueno de otras capas: borra y devuelve solo lo que llama.cpp guardó
+    por su cuenta (no es de su parte, ni está en el libro, ni lleva el nombre de una huella real: con un fallo de caché por
+    trozos le llegan ceros). Lo de su parte con otro tamaño también se borra."""
+    import nint_trozos as nt
+    esp, buenas = nt.esperados(man, capas), libro_cache(cache)
+    reales = {x["f"] for x in man.get("tensores", []) if x.get("f")}
+    raros = []
+    for f in cache.iterdir() if cache.exists() else []:
+        n = f.name
+        if not f.is_file() or n.startswith(LIBRO_CACHE) or n.endswith(".parte"):
+            continue
+        if n in esp:
+            if f.stat().st_size != esp[n]["b"]:
+                raros.append(n); f.unlink(missing_ok=True)
+        elif n not in buenas and n not in reales:
+            raros.append(n); f.unlink(missing_ok=True)
+    return raros
+
+
+def podar_cache(cache: Path, max_gb: float, guardar=frozenset()):
     """La caché de capas no pasa de max_gb: se borran primero las más viejas."""
-    fs = sorted((p for p in cache.glob("*") if p.is_file()), key=lambda p: p.stat().st_mtime)
-    total = sum(p.stat().st_size for p in fs)
+    fs = sorted((p for p in cache.glob("*") if p.is_file() and p.name not in guardar and not p.name.startswith(LIBRO_CACHE)),
+                key=lambda p: p.stat().st_mtime)
+    total = sum(p.stat().st_size for p in cache.glob("*") if p.is_file() and p.name in guardar)
+    total += sum(p.stat().st_size for p in fs)
     while fs and total > max_gb * 2 ** 30:
         p = fs.pop(0); total -= p.stat().st_size; p.unlink(missing_ok=True)
 
@@ -806,9 +863,11 @@ def servir(config: Path, url_ordenes: str = URL_ORDENES):
             # sha256 cada uno) a la caché del trozo de llama.cpp. Así quien dirige nunca le manda ceros.
             import nint_trozos as nt
             man, capas = leer_manifiesto(orden, d), capas_de(orden)
-            raros = nt.limpiar_cache(man, capas, cache / "rpc")
+            raros = raros_cache(man, capas, cache / "rpc")
             if raros:
-                registrar(d, f"caché: borrados {len(raros)} ficheros que no son de este trozo")
+                registrar(d, f"caché: borrados {len(raros)} ficheros que no se bajaron aquí")
+            if asegurar_propios(man, capas, cache / "rpc"):
+                registrar(d, "caché: comprobadas con su sha256 las capas que ya tenía")
             poner_estado(d, prestando=False, motivo=f"bajando su trozo del modelo (capas {capas[0]}-{capas[1] - 1})")
 
             def seguir_bajada():
@@ -825,6 +884,8 @@ def servir(config: Path, url_ordenes: str = URL_ORDENES):
                                  lambda abrir: nt.preparar_cache(man, capas, cache / "rpc", abrir=abrir, seguir=seguir_bajada,
                                                                  aviso=lambda s: poner_estado(d, motivo=f"bajando su trozo: {s}")),
                                  seguir_bajada)
+            apuntar_cache(cache / "rpc", nt.esperados(man, capas))
+            podar_cache(cache / "rpc", float(o.get("cache_max_gb", 30)), guardar=set(nt.esperados(man, capas)))
             registrar(d, f"trozo listo: capas {capas[0]}-{capas[1] - 1}, {n / 2 ** 30:.2f} GB bajados en {ahora() - t0:.0f} s")
         else:
             podar_cache(cache / "rpc", float(o.get("cache_max_gb", 30)))
@@ -874,7 +935,7 @@ def servir(config: Path, url_ordenes: str = URL_ORDENES):
             if memoria_apretada(_pids(procs)) or b:
                 registrar(d, f"el dueño necesita el equipo ({b or 'memoria'}): préstamo apagado"); break
             if man is not None:
-                raros = nt.limpiar_cache(man, capas, cache / "rpc")
+                raros = raros_cache(man, capas, cache / "rpc")
                 if raros:   # llama.cpp guardó pesos que no tenía: le llegaron ceros, la carga no vale
                     registrar(d, f"fallo de caché ({len(raros)} pesos que no eran de este trozo): se apaga para que quien dirige no use ceros")
                     break
