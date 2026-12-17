@@ -575,7 +575,8 @@ def pagos_emision(params: dict, hora: int, epocas_prev: list, detalle: dict, ext
 def _pago_entrena(red_conf: dict):
     if red_conf.get("pago_entrena") is not True:
         return None
-    return {"firmante": red_conf.get("entrena_firmante"), "u": int(red_conf.get("u_entrena", 10))}
+    # sin importar nint_pago_entrena: un firmante que aún no lo tiene sigue firmando las épocas sin recibos
+    return {"firmante": red_conf.get("entrena_firmante"), "u": int(red_conf.get("u_entrena", 1_400_000))}
 
 
 def _reglas(red_conf: dict) -> dict:
