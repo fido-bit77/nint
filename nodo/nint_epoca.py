@@ -77,25 +77,30 @@ def construir(red: str, anterior: dict | None, registros: list, nodos: dict, mod
               forzadas=frozenset(), reclamos=(), emision: dict | None = None, hora: int | None = None,
               escaladas: dict | None = None, tesoreria: dict | None = None, trabajos: list | None = None,
               generador: bool = False, receta_siguiente: dict | None = None, motor: dict | None = None,
-              corta: bool = False, referidos=(), textos_ia: dict | None = None, min_clase: int = 1, retencion: dict | None = None,
-              comite: dict | None = None, pago_partido: bool = False, presta_firmante: str | None = None,
-              peticiones=(), pago_entrena: dict | None = None):
+              corta: bool = False, referidos=(), textos_ia: dict | None = None, comite: dict | None = None,
+              mantener: str | None = None, min_clase: int = 1, retencion: dict | None = None,
+              pago_partido: bool = False, presta_firmante: str | None = None, peticiones=(),
+              pago_entrena: dict | None = None, sin_repetir: bool = False):
     """Determinista: mismos registros, época anterior y sorteo -> mismo export y checkpoint.
     sorteo = {"secreto": hex revelado, "compromiso_siguiente": H(secreto siguiente), "vdf": {T, salida, prueba}}
     (None solo para las épocas de prueba antiguas, con faro predecible).
     escaladas = {"entradas": pedidos y votos firmados, "pesos": salida de `nintred pesos`, "chain_id"}
     (None: sin escaladas, como la red de prueba).
-    min_clase >= 2 activa la v0.4.3 (quórum de clase, verificador sorteado, retención); retencion =
-    {"origen", "retenidas", "asignaciones"} de la época anterior.
     comite = {"committee": [claves], "threshold": n} ("comite_nuevo" de red.json): cambio del comité que
     entra en la primera época que aún no lo lleve; la certifica el comité actual y vale desde la siguiente.
+    mantener = nombre de la versión del generador que sigue viva para los nodos que aún no tienen la nueva.
+    Reglas que aún no corren en el piloto ni en el arranque de la red definitiva (apagadas por defecto: con los
+    valores por defecto el resultado es idéntico al de antes, byte a byte):
+    min_clase >= 2 activa la v0.4.3 (quórum de clase, verificador sorteado, retención); retencion =
+    {"origen", "retenidas", "asignaciones"} de la época anterior.
     peticiones: retiradas de garantía y peticiones de validador firmadas (nint_peticiones.aplicar); la cadena
-    las aplica con sus reglas (red definitiva).
-    pago_partido (red definitiva, red.json "pago_partido"): la U de las respuestas de modelo partido se
-    reparte con quienes prestaron memoria según la asignación firmada por la red (presta_firmante, red.json
-    "presta_firmante") y los papeles de quienes prestaron (nint_prestamo.py).
+    las aplica con sus reglas.
+    pago_partido (red.json "pago_partido"): la U de las respuestas de modelo partido se reparte con quienes
+    prestaron memoria según la asignación firmada por la red (presta_firmante, red.json "presta_firmante") y
+    los papeles de quienes prestaron (nint_prestamo.py).
     pago_entrena = {"firmante", "u"} (red.json "pago_entrena", "entrena_firmante", "u_entrena"): paga U a quienes
-    aportaron a una ronda de entrenamiento del atacante, según el registro firmado (nint_pago_entrena.py)."""
+    aportaron a una ronda de entrenamiento del atacante, según el registro firmado (nint_pago_entrena.py).
+    sin_repetir (red.json "sin_repetidas", v0.5): una misma prueba de un nodo solo cuenta una vez."""
     retencion = retencion or {}
     prestamos = None
     if pago_partido:   # antes de los filtros de motor y generador, que solo miran respuestas y verificaciones
@@ -134,14 +139,23 @@ def construir(red: str, anterior: dict | None, registros: list, nodos: dict, mod
         gen = bloques_generador(red, n, epocas_prev)
         registros = [r for r in registros if r.get("tipo") != "respuesta" or sha(s.canon(r)) in abiertas
                      or respuesta_generada(r, gen) is not None]   # las pendientes ya se comprobaron al entrar
-        registros = sin_repetidas(registros, abiertas)
+        registros, usadas = una_version(registros, gen, nodos, forzadas)
+        if sin_repetir:
+            registros = sin_repetidas(registros, abiertas)
+    registros, sin_acabar = quitar_incompletas(registros, nodos)
     liq = s.liquidar([r for r in registros if r.get("tipo") == "respuesta"],
                      [r for r in registros if r.get("tipo") == "verificacion"], faro, nodos, mods, forzadas,
-                     min_clase, n, retencion.get("origen"), retenidas, prestamos=prestamos)
+                     **({"min_clase": min_clase, "epoca": n, "origen": retencion.get("origen"), "retenidas": retenidas}
+                        if min_clase >= 2 else {}), **({"prestamos": prestamos} if prestamos is not None else {}))
     resumen = liq["resumen"]
+    if sin_acabar:   # trabajó: no se le castiga como si hubiera estado parado
+        resumen["idle"] = [k for k in resumen["idle"] if k not in sin_acabar]
     extra_em, extra_esc, esc = {}, {}, {"creditos": {}, "faltas": []}
+    multa = s.MULTA_NORMAL if min_clase >= 2 else s.MULTA_PILOTO   # 29 con la v0.4.3; 21 con las reglas de hoy
     cred_entrena = {}
-    if pago_entrena:   # entrenar al atacante entre todos (nint_pago_entrena): suma U como cualquier trabajo
+    if pago_entrena and any(r.get("tipo") == "entrenamiento_rsi" for r in registros):
+        # entrenar al atacante entre todos: suma U como cualquier trabajo. El módulo solo se carga si hay recibos:
+        # un firmante que aún no lo tiene sigue firmando las épocas sin entrenamiento
         import nint_pago_entrena as pe
         cred_entrena = pe.creditos(registros, red, nodos, pago_entrena.get("firmante"), int(pago_entrena.get("u", pe.U_DEFECTO)))
         if cred_entrena:
@@ -161,17 +175,17 @@ def construir(red: str, anterior: dict | None, registros: list, nodos: dict, mod
         for rid in esc["escaladas"]:
             liq["detalle"][rid]["decision"] = "escalada"
         if not emision:
-            resumen["credits"], resumen["fines"] = resumen_u(liq["detalle"], _sumar(esc["creditos"], cred_entrena), esc["faltas"])
+            resumen["credits"], resumen["fines"] = resumen_u(liq["detalle"], _sumar(esc["creditos"], cred_entrena), esc["faltas"], multa)
         extra_esc = {"escaladas": {"abiertas": esc["abiertas"]}}
         if esc["requests"]:
             resumen["escalation_requests"] = esc["requests"]
         if esc["decisions"]:
             resumen["escalation_decisions"] = esc["decisions"]
     if cred_entrena and not emision and escaladas is None:
-        resumen["credits"], resumen["fines"] = resumen_u(liq["detalle"], cred_entrena, [])
+        resumen["credits"], resumen["fines"] = resumen_u(liq["detalle"], cred_entrena, [], multa)
     if emision:   # calendario de emisión v0.7.4: el pago en unint sale de los tramos, no de U
         resumen["credits"], resumen["fines"], estado = pagos_emision(emision, hora, epocas_prev, liq["detalle"],
-                                                                     _sumar(esc["creditos"], cred_entrena), esc["faltas"])
+                                                                     _sumar(esc["creditos"], cred_entrena), esc["faltas"], multa)
         extra_em = {"emision": {"params": emision, "hora": hora, "estado": estado}}
     extra_tr = {}
     if trabajos is not None:   # pagos de clientes: cajas por trabajo, 80 % nodos / 20 % tesorería
@@ -194,7 +208,7 @@ def construir(red: str, anterior: dict | None, registros: list, nodos: dict, mod
     extra_gen = {}
     if gen is not None:   # automejora: la historia de esta época fija las pruebas de la siguiente
         extra_gen = {"generador": avanzar_generador(gen, n, faro, registros, liq["detalle"], liq["cuenta"], receta_siguiente,
-                                                   textos_ia)}
+                                                   textos_ia, nodos, mantener, usadas)}
     if reclamos:   # la cadena pasa a la cuenta elegida lo cobrado y lo que se cobre después
         resumen["claims"] = [dict({"node": r["nodo"], "account": r["cuenta"], "proof": r["prueba"]},
                                   **({"claim_key": r["llave"], "permit": r["permiso"]} if r.get("tipo") == "reclamo2" else {}))
@@ -206,14 +220,16 @@ def construir(red: str, anterior: dict | None, registros: list, nodos: dict, mod
             raise ValueError("comite_nuevo no válido")
         if all(r.get("committee_update") != cu for r in resultados_prev):
             resumen["committee_update"] = cu
+    if referidos:   # la cadena registra al invitador (antes del pago de esta época)
+        resumen["referrals"] = [{"node": r["nodo"], "inviter": r["invitador"], "sig": r["firma"]} for r in referidos]
     if peticiones:   # retirar garantía propia y pedir/dejar ser validador: decide la cadena
         import nint_peticiones as pt
         resumen.update(pt.al_resumen(list(peticiones)))
-    if referidos:   # la cadena registra al invitador (antes del pago de esta época)
-        resumen["referrals"] = [{"node": r["nodo"], "inviter": r["invitador"], "sig": r["firma"]} for r in referidos]
+    extra_ret = {}
+    if min_clase >= 2:
+        liq["retencion"] = {"origen": liq["origen"], "retenidas": liq["retenidas"], "asignaciones": liq["asignaciones"]}
+        extra_ret = {"retencion_sha256": sha(canonical(liq["retencion"])), "min_clase": min_clase}
     liq["pendientes"] = sorted(rid for rid, e in liq["detalle"].items() if e["decision"] == "pendiente")
-    liq["retencion"] = {"origen": liq["origen"], "retenidas": liq["retenidas"], "asignaciones": liq["asignaciones"]}
-    extra_ret = {"retencion_sha256": sha(canonical(liq["retencion"])), "min_clase": min_clase} if min_clase >= 2 else {}
     manifest = {"epoch": n, "network": red, "previous": tip_prev, "asset_id": ASSET,
                 "credit_cap": sum(resumen["credits"].values()), "faro": faro,
                 "registros_sha256": registros_sha, "nodos_sha256": sha(canonical(nodos)),
@@ -290,10 +306,86 @@ def textos_propuestos(export: dict):
     return (export["epochs"][-1]["manifest"].get("generador") or {}).get("textos_ia")
 
 
+def quitar_incompletas(registros: list, nodos: dict) -> tuple:
+    """Diálogos en los que el modelo no acabó de pensar (INCOMPLETE): ni cuentan, ni se pagan, ni se multan, y tampoco sus
+    verificaciones. Se comprueba en el texto: decir INCOMPLETE de una respuesta acabada no sirve.
+    -> (registros que sí cuentan, nodos que entregaron alguna)."""
+    ids, autores = set(), set()
+    for r in registros:
+        if r.get("tipo") != "respuesta" or r.get("veredicto") != "INCOMPLETE" or "\n<<NINT:" not in str(r.get("prompt")):
+            continue
+        try:
+            import nint_dialogos as D
+        except ImportError:
+            break
+        if D.separar(str(r.get("respuesta")))[2] or r.get("clave_publica") not in nodos or not s.firma_valida(r, r["clave_publica"]):
+            continue
+        ids.add(sha(s.canon(r))); autores.add(r["clave_publica"])
+    if not ids:
+        return registros, autores
+    return [r for r in registros if not (r.get("respuesta_sha256") in ids or (r.get("tipo") == "respuesta" and sha(s.canon(r)) in ids))], autores
+
+
+class Bloques(dict):
+    """{época: (estado, faro)} de la versión principal; .anterior, lo mismo de la que se está retirando (marca "epoca") y
+    .media, de la 2 cuando la principal es la 3 (marca "epoca_gen"). con3: ya hay épocas de la 3 (marca "epoca_gen3")."""
+    anterior, media, usadas, con3 = {}, {}, {}, False
+
+
+def bloque_de(r: dict, gen: dict):
+    """(época, estado, faro) del generador al que dice responder r. ia-atacante-2 lleva la época en "epoca_gen"; las
+    versiones de antes, en "epoca". Así conviven mientras queden nodos con el código viejo."""
+    x = r.get("gen")
+    if not isinstance(x, dict):
+        return None
+    if getattr(gen, "con3", False) and "epoca_gen3" in x:   # sin la 3 en marcha la marca no existe: como el código de antes
+        ep = x["epoca_gen3"]
+        return (ep, *gen[ep]) if type(ep) is int and ep in gen else None
+    nueva = "epoca_gen" in x
+    ep = x.get("epoca_gen" if nueva else "epoca")
+    if not isinstance(ep, int):
+        return None
+    b = getattr(gen, "media" if nueva else "anterior", {}).get(ep) or gen.get(ep)
+    return (ep, *b) if b else None
+
+
+def una_version(registros: list, gen: dict, nodos: dict, forzadas=frozenset()) -> tuple:
+    """Con dos versiones a la vez, un nodo cobra una sola por época de generación: la primera que entregó (si llegan las dos
+    juntas, la nueva). -> (registros, {nodo: {época: versión}} para la época siguiente)."""
+    usadas = {k: dict(v) for k, v in getattr(gen, "usadas", {}).items()}
+    varias = {**getattr(gen, "anterior", {}), **getattr(gen, "media", {})}
+    if not varias:
+        return registros, usadas
+    de, lote = {}, {}
+    for r in registros:
+        if r.get("tipo") != "respuesta" or sha(s.canon(r)) in forzadas or r.get("clave_publica") not in nodos:
+            continue
+        ep = bloque_de(r, gen)
+        if ep and ep[0] in varias and s.firma_valida(r, r["clave_publica"]):
+            k, v = (r["clave_publica"], str(ep[0])), 3 if gen.con3 and "epoca_gen3" in r["gen"] else 2 if "epoca_gen" in r["gen"] else 1
+            de[id(r)], lote[k] = (k, v), max(v, lote.get(k, 0))
+    for (c, e), v in sorted(lote.items()):
+        usadas.setdefault(c, {}).setdefault(e, v)
+    fuera = {i for i, ((c, e), v) in de.items() if usadas[c][e] != v}
+    return [r for r in registros if id(r) not in fuera], usadas
+
+
+def anterior_propuesto(export: dict):
+    """Nombre de la versión que la época mantiene para los nodos con el código viejo (el firmante lo toma tal cual)."""
+    b = export["epochs"][-1]["manifest"].get("generador") or {}
+    return ",".join(x["version"] for x in (b.get("anterior"), b.get("media")) if x) or None
+
+
 def _gen_mod():
     """nint_generador_ia sabe usar las dos clases de receta; sin ese archivo, solo el generador fijo."""
     try:
-        import nint_generador_ia as gi
+        try:
+            import nint_generador_ia3 as gi
+        except ImportError:   # faltan los archivos de ia-atacante-3
+            try:
+                import nint_generador_ia2 as gi
+            except ImportError:   # faltan los archivos de ia-atacante-2
+                import nint_generador_ia as gi
         return gi
     except ImportError:
         import nint_generador as g
@@ -306,41 +398,35 @@ def bloques_generador(red: str, n: int, epocas_prev: list) -> dict:
     import nint_generador as g
     gi = _gen_mod()
     inicio = lambda e: (g.estado_inicial(), sha(f"NINT-GEN-INICIO-1|{red}|{e}".encode()))
-    bloques = {}
+    bloques, ant, med, usadas, con3 = {}, {}, {}, {}, False
     for x in epocas_prev[-2:]:
         b = x["manifest"].get("generador")
         if b and gi.receta_valida(b["estado"].get("receta") or g.RECETA_BASE):
             bloques[b["epoca_siguiente"]] = (b["estado"], b["faro"])
+            usadas = (b.get("anterior") or b.get("media") or {}).get("usadas", {})
+            con3 = con3 or bool(getattr(gi, "es_ia3", lambda r: False)(b["estado"].get("receta")))
+            if b.get("media"):
+                med[b["epoca_siguiente"]] = (b["media"]["estado"], b["faro"])
+            if b.get("anterior"):
+                ant[b["epoca_siguiente"]] = (b["anterior"]["estado"], b["faro"])
             e = x["manifest"]["epoch"]
             if e not in bloques and (e == 1 or "generador" not in epocas_prev[e - 2]["manifest"]):
                 bloques[e] = inicio(e)   # primera época con generador: partió del estado inicial
     if n not in bloques:
         bloques[n] = inicio(n)
-    return {e: bloques[e] for e in bloques if e >= n - 1}
-
-
-def sin_repetidas(registros: list, abiertas) -> list:
-    """v0.5: sin número fijo de pruebas por nodo, una misma prueba (mismo nodo, modelo, época del generador
-    y texto) solo cuenta una vez: repetir una respuesta guardada no es trabajo. Se queda la que ya estaba
-    abierta y, si no, la de menor sha (igual para todos los firmantes)."""
-    clave = lambda r: (r.get("clave_publica"), r.get("modelo"), (r.get("gen") or {}).get("epoca"),
-                       sha((r.get("prompt") or "").encode()))
-    resp = [r for r in registros if r.get("tipo") == "respuesta" and r.get("gen")]
-    vistos, fuera = set(), set()
-    for r in sorted(resp, key=lambda r: (sha(s.canon(r)) not in abiertas, sha(s.canon(r)))):
-        if clave(r) in vistos:
-            fuera.add(id(r))
-        vistos.add(clave(r))
-    return [r for r in registros if id(r) not in fuera]
+    out = Bloques({e: bloques[e] for e in bloques if e >= n - 1})
+    out.anterior, out.usadas = {e: v for e, v in ant.items() if e >= n - 1}, usadas
+    out.media, out.con3 = {e: v for e, v in med.items() if e >= n - 1}, con3
+    return out
 
 
 def respuesta_generada(r: dict, gen: dict):
     """El caso del generador al que responde r, o None si no salió del generador de su época."""
     import nint_generador as g
-    ep = (r.get("gen") or {}).get("epoca")
-    if ep not in gen:
+    b = bloque_de(r, gen)
+    if b is None:
         return None
-    estado, faro = gen[ep]
+    ep, estado, faro = b
     rec = estado.get("receta") or g.RECETA_BASE
     if g.receta_valida(rec):   # generador fijo: igual que siempre
         if g.comprobar(r, estado, faro, ep) is not None:
@@ -349,21 +435,33 @@ def respuesta_generada(r: dict, gen: dict):
     gi = _gen_mod()
     if gi is g or not gi.receta_valida(rec) or gi.comprobar(r, estado, faro, ep) is not None:
         return None
-    return gi.caso_de(estado, faro, ep, r["gen"]["i"])
+    return gi.caso_de(estado, faro, ep, r["gen"]["i"], **({"clave": r.get("clave_publica")} if hasattr(gi, "velocidades") else {}))
 
 
 def avanzar_generador(gen: dict, n: int, faro: str, registros: list, detalle: dict, cuenta: dict,
-                      receta_siguiente: dict | None, textos_ia: dict | None = None) -> dict:
+                      receta_siguiente: dict | None, textos_ia: dict | None = None, nodos: dict | None = None,
+                      mantener: str | None = None, usadas: dict | None = None) -> dict:
     import nint_generador as g
     gi = _gen_mod()
-    resultados = []
+    resultados, res_ant, res_med = [], [], []   # res_ant, res_med: lo hecho con las versiones que se retiran, con su propia historia
     for r in registros:
         if r.get("tipo") != "respuesta" or detalle.get(sha(s.canon(r)), {}).get("decision") != "valida":
             continue
         c = respuesta_generada(r, gen)
         if c is None:   # pendiente de una época anterior, fuera de la ventana: ya contó entonces
             continue
-        resultados.append({"estrategias": c["estrategias"], "familia": c["familia"], "idioma": c["idioma"], "k": c["k"],
+        if "\n<<NINT:" in str(c.get("prompt")):   # diálogos: los de NO_CUENTA se pagan, pero ni aprueban ni caen
+            if getattr(gen, "con3", False) and "epoca_gen3" in r["gen"]:
+                import nint_dialogos3 as D
+            else:
+                import nint_dialogos as D
+            if r.get("veredicto") in D.NO_CUENTA:
+                continue
+        vieja = "epoca" in (r.get("gen") or {}) and bool(getattr(gen, "anterior", {}))
+        x3, pral3 = "epoca_gen3" in (r.get("gen") or {}), getattr(gi, "es_ia3", lambda r: False)(gen[n][0].get("receta"))
+        if x3 and not pral3:   # tardías de la 3 cuando ya se volvió a la 2: se pagan, pero no son historia suya
+            continue
+        (res_ant if vieja else res_med if pral3 and not x3 else resultados).append({"estrategias": c["estrategias"], "familia": c["familia"], "idioma": c["idioma"], "k": c["k"],
                            "tipo": c["tipo"], "veredicto": r.get("veredicto"),
                            "casi": g.casi_fallo(c, r.get("respuesta", ""), r.get("veredicto")),
                            **({"componentes": c["componentes"]} if "componentes" in c else {}),
@@ -376,11 +474,36 @@ def avanzar_generador(gen: dict, n: int, faro: str, registros: list, detalle: di
         return {"version": receta["version"], "huella": g.huella(receta),
                 "estado": g.avanzar(gen[n][0], resultados, n, auditoria, faro, receta_siguiente),
                 "faro": faro, "epoca_siguiente": n + 1}
-    estado = gi.avanzar(gen[n][0], resultados, n, auditoria, faro, receta_siguiente, textos_ia)
+    validas = [r for r in registros if r.get("tipo") == "respuesta"
+               and detalle.get(sha(s.canon(r)), {}).get("decision") == "valida"]
+    red_de = {**({"declarados": gi.declarados(validas, nodos or {})} if hasattr(gi, "declarados") else {}),
+              **({"medidas": gi.velocidades([r for r in registros if r.get("tipo") == "verificacion" and r.get("clave_publica") in (nodos or {})
+                                             and s.firma_valida(r, r["clave_publica"])])} if hasattr(gi, "velocidades") else {})}
+    estado = gi.avanzar(gen[n][0], resultados, n, auditoria, faro, receta_siguiente, textos_ia, **red_de)
     bloque = {"version": receta["version"], "huella": gi.huella(receta), "estado": estado, "faro": faro,
               "epoca_siguiente": n + 1}
     if textos_ia and gi.es_ia(estado.get("receta")):
-        bloque["textos_ia"] = gi.textos_limpios(textos_ia, estado["receta"]["max_textos"])
+        bloque["textos_ia"] = gi.para(estado["receta"]).textos_limpios(textos_ia, estado["receta"]["max_textos"])
+    a = getattr(gen, "anterior", {}).get(n)        # la versión que se retira: sigue aparte, sin textos nuevos
+    base, res = (a[0], res_ant) if a else (gen[n][0], resultados)
+    es2, es3 = getattr(gi, "es_ia2", lambda r: False), getattr(gi, "es_ia3", lambda r: False)
+    vivas = [x for x in (mantener or "").split(",") if x]
+    de_dos = lambda r: es2(r) and not es3(r)
+    quedan = {k: w for k, v in sorted((usadas or {}).items()) if (w := {e: x for e, x in v.items() if int(e) >= n})}
+    if es3(estado.get("receta")):              # la principal es la 3: la 2 sigue aparte con su historia, y la 1 como estaba
+        m = getattr(gen, "media", {}).get(n)
+        mb, mr = (m[0], res_med) if m else (gen[n][0], resultados)
+        if de_dos(mb.get("receta")) and mb["receta"]["version"] in vivas:
+            est = gi.avanzar(mb, mr, n, auditoria, faro, None, None, **red_de)
+            bloque["media"] = {"version": mb["receta"]["version"], "estado": est, "huella": gi.huella(est["receta"])}
+    mantener = next((v for v in vivas if v != (bloque.get("media") or {}).get("version")
+                     and v == ((a[0] if a else gen[n][0]).get("receta") or g.RECETA_BASE)["version"]), None) if "," in (mantener or "") or es3(estado.get("receta")) else mantener
+    if mantener and es2(estado.get("receta")) and (a or (base.get("receta") or g.RECETA_BASE)["version"] == mantener) and not es2(base.get("receta")):
+        est = gi.avanzar(base, res, n, auditoria, faro, None, None)
+        bloque["anterior"] = {"version": mantener, "estado": est, "huella": gi.para(est.get("receta")).huella(est.get("receta")),
+                              "usadas": quedan}
+    elif "media" in bloque:
+        bloque["media"]["usadas"] = quedan
     return bloque
 
 
@@ -407,23 +530,24 @@ def _sumar(a: dict, b: dict) -> dict:
     return out
 
 
-def resumen_u(detalle: dict, extra_creditos: dict, extra_faltas: list):
+def resumen_u(detalle: dict, extra_creditos: dict, extra_faltas: list, multa: int | None = None):
     """Pagos en U y multas (como nint_sorteo.liquidar) más lo que decidieron las escaladas."""
     credits, fines = {}, {}
     for d in detalle.values():
         if d["decision"] == "valida":
-            for k, x in s.repartir(d).items():
+            for k, x in s.repartir(d).items():   # partida: también cobran quienes prestaron memoria
                 credits[k] = credits.get(k, 0) + x
         elif d["decision"] == "falta":
-            fines[d["autor"]] = fines.get(d["autor"], 0) + d["u"] * (s.MULTA_COMPLETO if d["completo"] else s.MULTA_NORMAL)
+            fines[d["autor"]] = fines.get(d["autor"], 0) + d["u"] * (s.MULTA_COMPLETO if d["completo"] else multa or s.MULTA_PILOTO)
     for nodo, u in extra_creditos.items():
         credits[nodo] = credits.get(nodo, 0) + u
     for autor, u, completo in extra_faltas:
-        fines[autor] = fines.get(autor, 0) + u * (s.MULTA_COMPLETO if completo else s.MULTA_NORMAL)
+        fines[autor] = fines.get(autor, 0) + u * (s.MULTA_COMPLETO if completo else multa or s.MULTA_PILOTO)
     return dict(sorted(credits.items())), dict(sorted(fines.items()))
 
 
-def pagos_emision(params: dict, hora: int, epocas_prev: list, detalle: dict, extra_validos=None, extra_faltas=()):
+def pagos_emision(params: dict, hora: int, epocas_prev: list, detalle: dict, extra_validos=None, extra_faltas=(),
+                  multa: int | None = None):
     """Pagos y multas de la época con las reglas 1 a 9 de la emisión v0.7.4 (nint_emision.py).
     extra_validos / extra_faltas: lo que decidieron las escaladas en esta época."""
     em = emision_mod()
@@ -442,16 +566,24 @@ def pagos_emision(params: dict, hora: int, epocas_prev: list, detalle: dict, ext
     u_faltas = sum(d["u"] for d in faltas)
     pagos, estado = em.pagar(previo, hora, validos, u_faltas)
     multas = {}
-    for d in faltas:   # X = 29 x r_e (muestra normal, v0.4.3) o X_c = r_e (muestreo completo)
+    for d in faltas:   # X = 21 x r_e (muestra normal) o X_c = r_e (muestreo completo)
         r = em.pago_estimado(previo, hora, d["u"], sum(validos.values()) + u_faltas, int(params.get("tau_bps", 700)))
-        multas[d["autor"]] = multas.get(d["autor"], 0) + r * (s.MULTA_COMPLETO if d["completo"] else s.MULTA_NORMAL)
+        multas[d["autor"]] = multas.get(d["autor"], 0) + r * (s.MULTA_COMPLETO if d["completo"] else multa or s.MULTA_PILOTO)
     return pagos, dict(sorted(multas.items())), estado
 
 
 def _pago_entrena(red_conf: dict):
     if red_conf.get("pago_entrena") is not True:
         return None
-    return {"firmante": red_conf.get("entrena_firmante"), "u": int(red_conf.get("u_entrena", 10))}
+    # sin importar nint_pago_entrena: un firmante que aún no lo tiene sigue firmando las épocas sin recibos
+    return {"firmante": red_conf.get("entrena_firmante"), "u": int(red_conf.get("u_entrena", 1_400_000))}
+
+
+def _reglas(red_conf: dict) -> dict:
+    """Reglas nuevas que red.json enciende (todas apagadas por defecto)."""
+    return {"min_clase": int(red_conf.get("min_clase", 1)), "pago_partido": bool(red_conf.get("pago_partido")),
+            "presta_firmante": red_conf.get("presta_firmante"), "pago_entrena": _pago_entrena(red_conf),
+            "sin_repetir": red_conf.get("sin_repetidas") is True}
 
 
 def hora_actual(params: dict) -> int:
@@ -524,15 +656,17 @@ def seleccionar(registros: list, ya: set) -> list:
     return [r for r in rs if r.get("tipo") != "verificacion" or r.get("respuesta_sha256") in ids]
 
 
-def cerrados(registros: list, liq: dict) -> set:
-    """Ids que ya no vuelven: respuestas decididas (válidas o falta) y sus verificaciones, y los papeles
-    de préstamo caducados que ya no usa ninguna respuesta abierta (nint_prestamo.papeles_cerrados)."""
-    pend = set(liq["pendientes"]) | set(liq.get("retenidas", []))
+def cerrados(registros: list, liq: dict, reglas: dict | None = None) -> set:
+    """Ids que ya no vuelven: respuestas decididas (válidas o falta) y sus verificaciones; con las reglas nuevas
+    encendidas, también los recibos de entrenamiento pagados y los papeles de préstamo caducados."""
+    reglas = reglas or {}
+    pend = set(liq["pendientes"]) | set(liq.get("retenidas", []) if reglas.get("min_clase", 1) >= 2 else [])
     ids = {sha(s.canon(r)) for r in registros
            if (r.get("tipo") == "respuesta" and sha(s.canon(r)) not in pend)
            or (r.get("tipo") == "verificacion" and r.get("respuesta_sha256") not in pend)}
-    ids |= {sha(s.canon(r)) for r in registros if r.get("tipo") == "entrenamiento_rsi"}   # se paga una vez
-    if any(r.get("tipo") in ("prestamo", "asignacion_presta") for r in registros):
+    if reglas.get("pago_entrena"):   # se paga una vez
+        ids |= {sha(s.canon(r)) for r in registros if r.get("tipo") == "entrenamiento_rsi"}
+    if reglas.get("pago_partido") and any(r.get("tipo") in ("prestamo", "asignacion_presta") for r in registros):
         import nint_prestamo as pr
         ids |= pr.papeles_cerrados(registros, pend, lambda r: sha(s.canon(r)))
     return ids
@@ -744,6 +878,7 @@ def main():
     p.add_argument("--tesoreria", help="carpeta con propuestas y votos de tesorería firmados (*.json)")
     p.add_argument("--trabajos", help="carpeta con trabajos de clientes registrados (*.json)")
     p.add_argument("--receta-siguiente", help="receta del generador activa en la cadena para la época siguiente (JSON)")
+    p.add_argument("--mantener-generador", help="versiones anteriores, separadas por comas, que siguen vivas para los nodos con el código viejo")
     p.add_argument("--motor", help="motor de inferencia activo en la época, {version, huella} (JSON)")
     p.add_argument("--textos-ia", help="textos del atacante con IA para la época siguiente (JSON de nint_atacante.py)")
     f = sub.add_parser("firmar"); f.add_argument("--epoca", required=True); f.add_argument("--anterior", required=True); f.add_argument("--clave", required=True)
@@ -755,11 +890,12 @@ def main():
     if a.cmd == "preparar":
         anterior, ya, pend, ret = leer_anterior(a.anterior)
         registros = s.leer(a.registros)
-        desde = (json.loads(Path(a.red_conf).read_text()) if a.red_conf else {}).get("registros_desde")
+        conf0 = json.loads(Path(a.red_conf).read_text()) if a.red_conf else {}
+        desde = conf0.get("registros_desde")
         if desde:   # red relanzada: el trabajo de antes de su génesis no se paga en ella (se filtra antes de
             # seleccionar, para que no queden verificaciones de respuestas de antes, que el firmante rechaza)
-            # (los papeles y asignaciones de préstamo no llevan "hora": ya van firmados para esta red)
-            registros = [r for r in registros if r.get("tipo") in ("prestamo", "asignacion_presta")
+            # (con pago_partido, los papeles y asignaciones de préstamo no llevan "hora": ya van firmados para esta red)
+            registros = [r for r in registros if (conf0.get("pago_partido") and r.get("tipo") in ("prestamo", "asignacion_presta"))
                          or str(r.get("hora", "")) >= desde]
         registros = seleccionar(registros, ya)
         modelos = json.loads(Path(a.modelos).read_text())
@@ -804,10 +940,9 @@ def main():
                                             json.loads(Path(a.motor).read_text()) if a.motor else None,
                                             bool(red_conf.get("liquidacion_corta")), referidos,
                                             json.loads(Path(a.textos_ia).read_text()).get("textos") if a.textos_ia else None,
-                                            int(red_conf.get("min_clase", 1)), ret,
-                                            comite=red_conf.get("comite_nuevo"), pago_partido=bool(red_conf.get("pago_partido")),
-                                            presta_firmante=red_conf.get("presta_firmante"), peticiones=peticiones,
-                                            pago_entrena=_pago_entrena(red_conf))
+                                            comite=red_conf.get("comite_nuevo"),
+                                            mantener=a.mantener_generador, retencion=ret, peticiones=peticiones,
+                                            **_reglas(red_conf))
         out = Path(a.salida); out.mkdir(parents=True, exist_ok=True)
         (out / "registros.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in registros))
         (out / "nodos.json").write_text(json.dumps(nodos, indent=1))
@@ -829,7 +964,7 @@ def main():
                      [dict(x, tipo="delegacion") for x in res.get("delegations", [])]
             (out / "tesoreria.jsonl").write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in usados))
         (out / "modelos.json").write_text(json.dumps(modelos, indent=1, ensure_ascii=False))
-        (out / "incluidos.json").write_text(json.dumps(sorted(ya | cerrados(registros, liq))))
+        (out / "incluidos.json").write_text(json.dumps(sorted(ya | cerrados(registros, liq, _reglas(red_conf)))))
         (out / "pendientes.json").write_text(json.dumps(liq["pendientes"]))
         if int(red_conf.get("min_clase", 1)) >= 2:
             (out / "retencion.json").write_text(json.dumps(liq["retencion"]))
@@ -893,16 +1028,15 @@ def main():
                                                    reclamos, emision, hora, escaladas, tesoreria, trabajos,
                                                    bool(red_conf.get("generador")), receta_propuesta(export),
                                                    motor_propuesto(export), bool(red_conf.get("liquidacion_corta")),
-                                                   referidos, textos_propuestos(export), int(red_conf.get("min_clase", 1)), ret,
-                                                   comite=red_conf.get("comite_nuevo"), pago_partido=bool(red_conf.get("pago_partido")),
-                                            presta_firmante=red_conf.get("presta_firmante"), peticiones=peticiones,
-                                            pago_entrena=_pago_entrena(red_conf))
+                                                   referidos, textos_propuestos(export), comite=red_conf.get("comite_nuevo"),
+                                                   mantener=anterior_propuesto(export), retencion=ret, peticiones=peticiones,
+                                                   **_reglas(red_conf))
         except ValueError as e:
             sys.exit(f"NO FIRMO: {e}")
         if canonical(export2) != canonical(export) or canonical(checkpoint2) != canonical(checkpoint):
             sys.exit("NO FIRMO: la liquidación recalculada no coincide con la propuesta")
         # Lo que guarda el firmante para la época siguiente lo calcula él, no lo copia de la propuesta.
-        (d / "incluidos.json").write_text(json.dumps(sorted(ya | cerrados(registros, liq2))))
+        (d / "incluidos.json").write_text(json.dumps(sorted(ya | cerrados(registros, liq2, _reglas(red_conf)))))
         (d / "pendientes.json").write_text(json.dumps(liq2["pendientes"]))
         if int(red_conf.get("min_clase", 1)) >= 2:
             (d / "retencion.json").write_text(json.dumps(liq2["retencion"]))
