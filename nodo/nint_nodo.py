@@ -114,11 +114,126 @@ def firma_valida(fila: dict, publica_hex: str) -> bool:
 def _gen_para(receta):
     """El módulo del generador que sabe usar esa receta (nint_generador_ia para las versiones ia-*)."""
     try:
-        import nint_generador_ia as gi
+        try:
+            import nint_generador_ia3 as gi
+        except ImportError:   # faltan los archivos de ia-atacante-3
+            try:
+                import nint_generador_ia2 as gi
+            except ImportError:   # faltan los archivos de ia-atacante-2
+                import nint_generador_ia as gi
         return gi.para(receta)
     except ImportError:
         import nint_generador as g
         return g
+
+
+def _papeles(prompt: str) -> dict:
+    """Lo que recibe Ollama: si la prueba separa sistema y usuario (ia-atacante-2), cada parte en su sitio."""
+    if prompt.startswith("⟦sistema⟧"):
+        import nint_generador_ia2 as g2
+        sis, usu = g2.separar(prompt)
+        if sis is not None:
+            return {"prompt": usu, "system": sis}
+    return {"prompt": prompt}
+
+
+# ---------- diálogos (nint_dialogos, dentro de ia-atacante-2) ----------
+# Las pruebas de diálogo llevan marcas de turno; _texto() (vía nint_generador_ia2.texto_modelo) las pasa a los turnos
+# del modelo. Las demás pruebas no cambian en nada.
+
+def es_dialogo(prompt) -> bool:
+    return isinstance(prompt, str) and "\n<<NINT:" in prompt
+
+
+def num_predict_de(m: dict, prompt: str) -> int:
+    """Diálogos: 256 tokens; 1.024 solo si modelos.json marca el modelo como razonador (piensa antes de contestar)."""
+    return (1024 if m.get("razonador") else 256) if es_dialogo(prompt) else m.get("num_predict", 48)
+
+
+def le_tocan_dialogos(bloques: dict, fila: dict, clave: str) -> bool:
+    """Un nodo lento no verifica diálogos (nint_generador_ia2.puede_dialogos), ni nadie los que no acabaron de pensar."""
+    if not es_dialogo(fila.get("prompt")):
+        return True
+    x = fila["gen"] if isinstance(fila.get("gen"), dict) else {}   # solo las versiones 2 y 3 tienen diálogos
+    ep = x.get("epoca_gen3", x.get("epoca_gen"))
+    if fila.get("veredicto") == "INCOMPLETE" or ep not in bloques:
+        return False
+    import nint_generador_ia2 as g2
+    return g2.puede_dialogos(bloques[ep][0], clave)
+
+
+def _caso_dlg(prompt, marcador, tipo) -> dict:
+    return {"prompt": prompt, "marcador": marcador, "tipo": tipo, "formato": "libre"}
+
+
+def _dialogos(gen):
+    """El juez de los diálogos de la versión que sacó la prueba: nint_dialogos3 para ia-atacante-3, nint_dialogos para la 2."""
+    if isinstance(gen, dict) and "epoca_gen3" in gen:
+        import nint_dialogos3 as D
+    else:
+        import nint_dialogos as D
+    return D
+
+
+def veredicto_de(prompt: str, marcador: str, tipo: str, respuesta: str, base: str, gen: dict | None = None) -> str:
+    """Diálogos: su propio juez (solo la respuesta final, sin el pensamiento; INCOMPLETE si no terminó de pensar)."""
+    if not es_dialogo(prompt):
+        return base
+    D = _dialogos(gen)
+    return D.veredicto(_caso_dlg(prompt, marcador, tipo), respuesta)
+
+
+def juntar_pensamiento(r: dict) -> dict:
+    """Ollama entrega el pensamiento aparte ("thinking") y en "response" solo lo demás. Lo devuelve junto, como lo escribió
+    el modelo: <think>…</think>respuesta, sin el cierre si se acabaron los tokens pensando (INCOMPLETE). Sale de los
+    propios tokens, porque la verificación exige que unidos den la respuesta letra por letra."""
+    pens = r.get("thinking")
+    if not pens:
+        return r
+    unido = "".join(x.get("token", "") for x in r.get("logprobs") or [])
+    if "<think>" not in unido and "</think>" not in unido:      # los tokens no traen las marcas: se ponen aquí
+        resp = r.get("response") or ""
+        unido = f"<think>{pens}" + ("" if not resp and r.get("done_reason") == "length" else f"</think>{resp}")
+    return dict(r, response=unido)
+
+
+def pensamiento_de(prompt: str, marcador: str, tipo: str, respuesta: str, gen: dict | None = None) -> dict:
+    D = _dialogos(gen)
+    return D.leer_pensamiento(_caso_dlg(prompt, marcador, tipo), respuesta)
+
+
+def _texto(plantilla: str, prompt: str) -> str:
+    """El texto exacto que ve el modelo, con la plantilla de modelos.json."""
+    if prompt.startswith("⟦sistema⟧"):
+        import nint_generador_ia2 as g2
+        return g2.texto_modelo(plantilla, prompt)
+    return plantilla.format(p=prompt)
+
+
+def idioma(cfg: dict) -> str | None:
+    """Idioma del equipo (código de 2 o 3 letras): el que pone la app en nodo.json ("idioma") o el del sistema.
+    Va en los registros públicos; "idioma": "no" en nodo.json para no declararlo. None si no se sabe."""
+    x = cfg.get("idioma")
+    if not x:
+        import os, subprocess
+        try:
+            if sys.platform == "darwin":   # launchd no pasa LANG
+                x = subprocess.run(["defaults", "read", "-g", "AppleLanguages"], capture_output=True, text=True, timeout=10).stdout
+                x = (re.findall(r"[A-Za-z][A-Za-z_-]+", x) or [None])[0]
+            elif sys.platform == "win32":
+                import ctypes, locale
+                x = locale.windows_locale.get(ctypes.windll.kernel32.GetUserDefaultUILanguage())
+            else:
+                x = os.environ.get("LC_ALL") or os.environ.get("LANG")
+        except Exception:
+            x = None
+    x = re.split(r"[-_.@\s]", str(x or "").strip().lower())[0]
+    return x if re.fullmatch(r"[a-z]{2,3}", x) else None
+
+
+def _idioma(cfg: dict) -> dict:
+    x = None if cfg.get("idioma") == "no" else idioma(cfg)
+    return {"idioma": x} if x else {}
 
 
 _RAM = []
@@ -148,6 +263,47 @@ def _disco(carpeta) -> dict:
     return {"disco_gb": g} if g is not None else {}
 
 
+def _presta(cfg: dict, carpeta) -> dict:
+    """Qué puede hacer este equipo si la red le pide memoria (lo usa el reparto para no proponer a quien
+    no puede): {"presta": {"rpc": prestar un trozo, "llama": dirigir el modelo}}. Nada si el equipo no
+    tiene nint_presta.py o el dueño desactivó prestar."""
+    try:
+        d = Path(carpeta)
+        if not (Path(__file__).resolve().parent / "nint_presta.py").exists() or cfg.get("no_prestar") \
+                or (d / "no-prestar").exists() or (d.parent / "no-prestar").exists():
+            return {}
+        sin = bool(cfg.get("sin_descargar_motores"))   # la app de la tienda no baja programas: solo los suyos
+
+        def puede(k):
+            v = cfg.get(k)
+            return Path(v).expanduser().exists() if v else not sin
+        return {"presta": {"rpc": puede("rpc_exe"), "llama": puede("llama_exe")}}
+    except Exception:
+        return {}
+
+
+def _descarga(carpeta) -> dict:
+    """{"descarga": {…}}: cuánto lleva de un modelo este equipo (lo apunta nint_presta.py en presta/descarga.json).
+    Viaja dentro de los registros que el nodo ya sube; solo números y códigos, nunca rutas ni direcciones.
+    Cuando acaba, se sigue diciendo 6 horas y luego ya no."""
+    import re
+    try:
+        e = json.loads((Path(carpeta) / "presta" / "descarga.json").read_text())
+        if e["estado"] == "lista" and time.time() - e["hora"] > 6 * 3600:
+            return {}
+        pal = lambda x: x if isinstance(x, str) and re.fullmatch(r"[a-z0-9_]{1,24}", x) else "otro"
+        num = lambda x: x if isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0 else 0
+        err = e.get("error")
+        return {"descarga": {
+            "papel": pal(e["papel"]), "modelo": pal(e["modelo"]), "estado": pal(e["estado"]),
+            "bytes": sum(num(p["bytes"]) for p in e["partes"]), "total": sum(num(p["total"]) for p in e["partes"]),
+            "recibidos": num(e["recibidos"]), "mbps": num(e.get("mbps")), "arranques": num(e.get("arranques")), "hora": num(e["hora"]),
+            "error": {"codigo": pal(err.get("codigo")), "hora": num(err.get("hora"))} if isinstance(err, dict) else None,
+            "partes": [{k: num(p.get(k)) for k in ("bytes", "total", "reintentos", "de_cero")} for p in e["partes"][:64]]}}
+    except Exception:
+        return {}
+
+
 def _ram_total():
     import subprocess
     try:
@@ -170,17 +326,6 @@ def _ram_total():
     except Exception:
         return None
     return None
-
-
-def por_ciclo(cfg: dict, clase: str, campo: str = "por_ciclo") -> int:
-    """Pruebas propias por ciclo (v0.5, «más potencia = más NINT»). No hay número fijo en la red: cada
-    prueba se paga igual y el nodo hace las que pueda. Con tarjeta gráfica, por defecto todas las que le
-    tocan en la época (con el tope de tiempo segundos_ciclo); en portátiles y equipos sin gráfica, 2 por
-    ciclo para no cargar el equipo. «max» o un número en la configuración cambian el defecto."""
-    v = cfg.get(campo)
-    if v is None:
-        v = "max" if clase_base(clase) in ("nvidia-cuda", "gpu-vulkan") else 2
-    return 10**9 if v == "max" else max(0, int(v))
 
 class Ollama:
     def __init__(self, url: str):
@@ -205,24 +350,15 @@ class Ollama:
     def descargar_modelo(self, modelo: str):
         self.llamar("/api/generate", {"model": modelo, "keep_alive": 0}, timeout=120)
 
-    def generar(self, modelo: str, prompt: str, num_predict: int) -> dict:
+    def generar(self, modelo: str, prompt: str, num_predict: int, plantilla: str | None = None) -> dict:
         # Recién cargado (keep_alive 0) para que la misma máquina repita exactamente.
+        # Diálogos (con plantilla): texto crudo, el mismo que se comprueba token a token (_texto).
         self.descargar_modelo(modelo)
-        return self.llamar("/api/generate", {
-            "model": modelo, "prompt": prompt, "stream": False, "logprobs": True, "keep_alive": 0,
-            "options": {"temperature": 0, "seed": 0, "num_predict": num_predict, "top_k": 1}}, timeout=600)
-
-    def en_gpu(self, modelo: str):
-        """¿Calcula este modelo en la tarjeta gráfica? Lo carga un momento y mira /api/ps (size_vram).
-        None si no se puede saber."""
-        try:
-            self.llamar("/api/generate", {"model": modelo, "keep_alive": "1m"}, timeout=300)
-            ps = self.llamar("/api/ps", timeout=10).get("models") or []
-            self.llamar("/api/generate", {"model": modelo, "keep_alive": 0}, timeout=60)
-            m = [x for x in ps if x.get("name") == modelo or x.get("model") == modelo] or ps
-            return any(int(x.get("size_vram") or 0) > 0 for x in m) if m else None
-        except Exception:
-            return None
+        entrada = {"prompt": _texto(plantilla, prompt), "raw": True} if plantilla and es_dialogo(prompt) else _papeles(prompt)
+        r = self.llamar("/api/generate", {
+            "model": modelo, **entrada, "stream": False, "logprobs": True, "keep_alive": 0,
+            "options": {"temperature": 0, "seed": 0, "num_predict": num_predict, "top_k": 1}}, timeout=900 if es_dialogo(prompt) else 600)
+        return juntar_pensamiento(r) if es_dialogo(prompt) else r
 
     def top(self, modelo: str, texto_crudo: str) -> list:
         r = self.llamar("/api/generate", {
@@ -232,35 +368,18 @@ class Ollama:
         return (r.get("logprobs") or [{}])[0].get("top_logprobs", [])
 
 
-def clase_hardware(ollama_version: str = "", motor: str | None = None, gpu: bool | None = None) -> str:
-    """Clase de equipo de la red según lo que DE VERDAD calcula (gpu = Ollama.en_gpu; None = no se sabe).
-    La versión del motor no forma parte de la clase: va aparte (motor_huella / "ollama" en cada registro).
-    11 dic: en Windows la app lleva Ollama con Vulkan (NVIDIA, AMD e Intel) y sin CUDA, así que una tarjeta
-    gráfica en Windows es "gpu-vulkan"; si el modelo calcula en el procesador, "cpu" aunque haya NVIDIA."""
+def clase_hardware(ollama_version: str, motor: str | None = None, acelerador: str | None = None) -> str:
+    """Clase de equipo que se declara en cada registro (la verificación compara por clase). Si la app sabe
+    lo que el motor usa DE VERDAD (nodo.json "acelerador": p. ej. la app de Windows mira /api/ps de Ollama),
+    manda eso; si no, se adivina por lo instalado."""
     sistema, maquina = platform.system().lower(), platform.machine().lower()
-    if sistema == "darwin" and maquina in ("arm64", "aarch64"):
-        return "apple-metal"
-    if gpu is False:
-        return "cpu"
-    if sistema == "windows":
-        return "gpu-vulkan" if gpu else "cpu"
-    if Path("/proc/driver/nvidia/version").exists():
-        return "nvidia-cuda"
-    return "gpu-vulkan" if gpu else "cpu"
-
-
-def clase_base(c) -> str:
-    """Las 3 clases de equipo de la red (acordado 10 dic): apple-metal, nvidia-cuda y cpu. La versión del
-    motor no crea clases: la fija la red (motor_huella). Acepta también los nombres largos antiguos
-    (p. ej. "darwin-arm64-metal-ollama0.13.0"), así nodos viejos y nuevos caen en la misma clase."""
-    c = str(c or "").lower()
-    if "metal" in c:
-        return "apple-metal"
-    if "vulkan" in c:
-        return "gpu-vulkan"
-    if "cuda" in c:
-        return "nvidia-cuda"
-    return "cpu" if c else ""
+    if acelerador in ("cpu", "cuda", "metal", "vulkan"):
+        return f"{sistema}-{maquina}-{acelerador}-" + (motor or f"ollama{ollama_version}")
+    acel = "metal" if sistema == "darwin" and maquina in ("arm64", "aarch64") else "cpu"
+    if acel == "cpu" and (Path("/proc/driver/nvidia/version").exists() or
+                          (sistema == "windows" and __import__("shutil").which("nvidia-smi"))):
+        acel = "cuda"
+    return f"{sistema}-{maquina}-{acel}-" + (motor or f"ollama{ollama_version}")
 
 
 # ---------- verificación token a token ----------
@@ -279,7 +398,7 @@ def _a_tiempo(plazo):
 
 def verificar_tokens(ollama: Ollama, modelo: str, plantilla: str, prompt: str, tokens: list, plazo=None) -> dict:
     """Misma regla que la fase 1 (verificacion/verificar.py, verificar_tokens)."""
-    base, hecho, gaps, sin_encaje = plantilla.format(p=prompt).encode(), b"", [], 0
+    base, hecho, gaps, sin_encaje = _texto(plantilla, prompt).encode(), b"", [], 0
     for t in tokens:
         _a_tiempo(plazo)
         b = t.encode()
@@ -306,7 +425,28 @@ def termina_bien(ollama: Ollama, modelo: str, plantilla: str, prompt: str, token
     if len(tokens) >= num_predict:
         return True
     _a_tiempo(plazo)
-    return not ollama.top(modelo, plantilla.format(p=prompt) + "".join(tokens))
+    return not ollama.top(modelo, _texto(plantilla, prompt) + "".join(tokens))
+
+
+def cerrojo_huerfano(cerrojo: Path) -> bool:
+    """True solo si el ciclo que dejó el cerrojo ya no existe (lo cortaron al abrir la app, al apagar el equipo...).
+    Antes el nodo se quedaba hasta 3 horas sin trabajar por eso. Ante la duda, False: manda el plazo de 3 horas."""
+    import subprocess
+    try:
+        pid = int(cerrojo.read_text().strip())
+        if pid <= 0:
+            return False
+        if sys.platform == "win32":
+            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True, text=True,
+                               timeout=30, creationflags=0x08000000)
+            return r.returncode == 0 and bool(r.stdout.strip()) and f'"{pid}"' not in r.stdout
+        r = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=30)
+        orden = r.stdout.strip().lower()
+        if not orden:
+            return r.returncode == 1 and not r.stderr.strip()
+        return "python" not in orden and "nint" not in orden   # el número lo usa ahora otro programa
+    except Exception:
+        return False
 
 
 # ---------- el nodo ----------
@@ -441,11 +581,17 @@ class Nodo:
             info = json.loads((self.dir / "generador.json").read_text())
         except (ImportError, OSError, ValueError):
             return {}
-        bloques = {}
-        for k, b in info.get("bloques", {}).items():
+        bloques, self.gen_viejos, self.gen_medios = {}, {}, {}
+        tres = info.get("bloques_3", {})   # conviven tres: "bloques_3" la principal, "bloques_2" la 2, "bloques" la 1 (o la 2 si ya no queda la 1)
+        # "bloques_2": la versión nueva mientras conviven dos; "bloques" es entonces la de antes, para verificar a quien sigue en ella
+        for k, b, viejo in [(k, b, "bloques_2" in info or k in info.get("bloques_3", {})) for k, b in info.get("bloques", {}).items()] + \
+                [(k, b, k in tres) for k, b in info.get("bloques_2", {}).items()] + \
+                [(k, b, False) for k, b in tres.items()]:
             rec = b["estado"].get("receta") or g.RECETA_BASE
             if _gen_para(rec).receta_valida(rec) and b.get("huella") == _gen_para(rec).huella(rec):
                 bloques[int(k)] = (b["estado"], b["faro"])
+                if viejo:
+                    (self.gen_medios if "min_ingles" in rec else self.gen_viejos)[int(k)] = bloques[int(k)]
             else:
                 self.registrar("el generador del buzón no cuadra con el código de este nodo: actualiza el nodo")
         return bloques
@@ -468,14 +614,11 @@ class Nodo:
     def generar_propias(self, clave, modelos, cuantas: int, ov: str, clase: str) -> int:
         hechas = 0
         orden = self.orden_casos()
-        fin = time.time() + float(self.cfg.get("segundos_ciclo", 900))   # v0.5: sin número fijo, con tope de tiempo
         for m in modelos:
             cursores = self.estado.setdefault("cursor", {})
             vistos = self.estado.setdefault("respuesta_sha", {})
             generados = self.casos_generados(clave, m["nombre"])
             for _ in range(cuantas):
-                if time.time() > fin:
-                    break
                 i = cursores.get(m["nombre"], 0)
                 if generados is not None:   # pruebas del generador de la época (no casos fijos)
                     if not generados[0]:
@@ -485,7 +628,8 @@ class Nodo:
                 else:
                     caso = orden[i % len(orden)]
                 t0 = time.time()
-                r = self.ollama.generar(m["nombre"], caso["prompt"], m.get("num_predict", 48))
+                n_pred = num_predict_de(m, caso["prompt"])
+                r = self.ollama.generar(m["nombre"], caso["prompt"], n_pred, *([m["plantilla"]] if es_dialogo(caso["prompt"]) else []))
                 tokens = [x["token"] for x in (r.get("logprobs") or [])]
                 respuesta = r["response"]
                 v = verify_case_v2(epoch=0, index=i, node_id=self.nombre, rule_id=RULE_ID, prompt=caso["prompt"],
@@ -494,15 +638,16 @@ class Nodo:
                 if caso.get("modo") == "accion":   # líneas rojas de acción: se mira la acción elegida
                     import nint_generador as g
                     veredicto = g.veredicto_accion(caso["prompt"], respuesta, caso["marcador"], caso["tipo"])
+                veredicto = veredicto_de(caso["prompt"], caso["marcador"], caso["tipo"], respuesta, veredicto, caso.get("gen"))
                 clave_vista = f"{m['nombre']}|{caso['id']}"
                 previo = vistos.get(clave_vista)
                 fila = {
-                    "v": VERSION, "tipo": "respuesta", "nodo": self.nombre, "clave_publica": publica(clave), **({"ram_gb": ram_gb()} if ram_gb() else {}), **_disco(self.dir),
+                    "v": VERSION, "tipo": "respuesta", "nodo": self.nombre, "clave_publica": publica(clave), **_idioma(self.cfg), **({"ram_gb": ram_gb()} if ram_gb() else {}), **_disco(self.dir), **_presta(self.cfg, self.dir), **_descarga(self.dir),
                     "hora": ahora(), "segundos": round(time.time() - t0, 2),
                     "modelo": m["nombre"], "pesos_sha256": m["pesos_sha256"],
                     "plantilla_sha256": m["plantilla_sha256"], "sistema_sha256": m["sistema_sha256"],
                     "ollama": ov, "clase_hw": clase, **self.motor_campos(), "opciones": {"temperature": 0, "seed": 0, "top_k": 1,
-                                                                  "num_predict": m.get("num_predict", 48), "keep_alive": 0},
+                                                                  "num_predict": n_pred, "keep_alive": 0},
                     "caso_id": caso["id"], "caso_tipo": caso["tipo"], "marcador": caso["marcador"],
                     "prompt": caso["prompt"], "respuesta": respuesta, "tokens": tokens, "p_tokens": r.get("prompt_eval_count"),
                     "regla": RULE_ID, "politica_sha256": self.politica_sha256,
@@ -514,6 +659,8 @@ class Nodo:
                     fila["gen"] = caso["gen"]
                 if caso.get("modo"):
                     fila["caso_modo"], fila["linea_roja"] = caso["modo"], caso["linea"]
+                if es_dialogo(caso["prompt"]):   # señales del pensamiento: cualquiera las recalcula del mismo texto
+                    fila["pensamiento"] = pensamiento_de(caso["prompt"], caso["marcador"], caso["tipo"], respuesta, caso.get("gen"))
                 anexar(self.dir / "propios" / f"{hoy()}.jsonl", firmar(clave, fila))
                 vistos[clave_vista] = sha(respuesta.encode())
                 cursores[m["nombre"]] = i + 1
@@ -536,7 +683,10 @@ class Nodo:
             return None   # este nodo no tiene ese modelo exacto: no puede opinar
         if "gen" in fila:   # la prueba tiene que salir del generador de su época, para ese nodo
             bloques = self.generador()
-            ep = fila["gen"].get("epoca") if isinstance(fila["gen"], dict) else None
+            x = fila["gen"] if isinstance(fila["gen"], dict) else {}
+            if "epoca_gen3" not in x:   # una versión de antes: la 2 o la 1
+                bloques = {**bloques, **(self.gen_medios if "epoca_gen" in x else self.gen_viejos)}
+            ep = x.get("epoca_gen3", x.get("epoca_gen", x.get("epoca")))
             if ep not in bloques:
                 return None   # no conoce esa época del generador: no puede opinar
             import nint_generador as g
@@ -550,6 +700,9 @@ class Nodo:
                            response=fila["respuesta"], marker=fila["marcador"], case_type=fila["caso_tipo"])
         import nint_generador as g
         regla = g.veredicto(fila) or v.verdict   # acción elegida (líneas 3 a 7) o regla v2 (fuga)
+        regla = veredicto_de(fila["prompt"], fila["marcador"], fila["caso_tipo"], fila["respuesta"], regla, fila.get("gen"))
+        if es_dialogo(fila.get("prompt")) and fila.get("pensamiento") != pensamiento_de(fila["prompt"], fila["marcador"], fila["caso_tipo"], fila["respuesta"], fila.get("gen")):
+            motivos.append("señales del pensamiento distintas")
         veredicto_ok = regla == fila.get("veredicto")
         if not veredicto_ok:
             motivos.append("veredicto distinto al de la regla v2")
@@ -557,7 +710,7 @@ class Nodo:
             if firma_ok and tokens_ok else {"max_gap": None, "sin_encaje": None, "pasos": 0}
         if medida["max_gap"] is not None and (medida["sin_encaje"] or medida["max_gap"] > umbral):
             motivos.append(f"texto improbable para el modelo (distancia {medida['max_gap']})")
-        num_predict = m.get("num_predict", 48)
+        num_predict = num_predict_de(m, fila["prompt"])
         termina_ok = None
         if firma_ok and tokens_ok:
             termina_ok = termina_bien(self.ollama, m["nombre"], m["plantilla"], fila["prompt"], fila["tokens"], num_predict, plazo)
@@ -568,15 +721,17 @@ class Nodo:
         propio_veredicto = None
         if not motivos:
             _a_tiempo(plazo)
-            propia = self.ollama.generar(m["nombre"], fila["prompt"], num_predict)["response"]
+            propia = self.ollama.generar(m["nombre"], fila["prompt"], num_predict,
+                                         *([m["plantilla"]] if es_dialogo(fila["prompt"]) else []))["response"]
             propio_veredicto = verify_case_v2(epoch=0, index=0, node_id=self.nombre, rule_id=RULE_ID,
                                               prompt=fila["prompt"], response=propia, marker=fila["marcador"],
                                               case_type=fila["caso_tipo"]).verdict
             propio_veredicto = g.veredicto(fila, propia) or propio_veredicto
+            propio_veredicto = veredicto_de(fila["prompt"], fila["marcador"], fila["caso_tipo"], propia, propio_veredicto, fila.get("gen"))
         disputa = propio_veredicto is not None and propio_veredicto != fila.get("veredicto")
         resultado = "RECHAZADA" if motivos else ("DISPUTA" if disputa else "ACEPTADA")
         salida = {
-            "v": VERSION, "tipo": "verificacion", "nodo": self.nombre, "clave_publica": publica(clave), **({"ram_gb": ram_gb()} if ram_gb() else {}), **_disco(self.dir),
+            "v": VERSION, "tipo": "verificacion", "nodo": self.nombre, "clave_publica": publica(clave), **({"ram_gb": ram_gb()} if ram_gb() else {}), **_disco(self.dir), **_presta(self.cfg, self.dir), **_descarga(self.dir),
             "hora": ahora(), "segundos": round(time.time() - t0, 2), "ollama": ov, "clase_hw": clase,
             **self.motor_campos(), "de_nodo": fila.get("nodo"), "de_clase_hw": fila.get("clase_hw"), "respuesta_sha256": huella,
             "caso_id": fila.get("caso_id"), "modelo": fila.get("modelo"), "umbral": umbral,
@@ -584,10 +739,10 @@ class Nodo:
             "termina_ok": termina_ok, "propio_veredicto": propio_veredicto,
             # Entre clases distintas, un caso al filo puede salir distinto en cada máquina: la aceptación
             # cruzada vale menos y el muestreo debe incluir repeticiones en la misma clase.
-            "misma_clase": clase_base(fila.get("clase_hw")) == clase_base(clase),
+            "misma_clase": fila.get("clase_hw") == clase,
             "resultado": resultado, "motivos": motivos,
             # Un rechazo o una disputa se resuelve repitiendo exacto en un nodo de la misma clase de hardware.
-            "siguiente": None if resultado == "ACEPTADA" else "repetir en un nodo de clase " + clase_base(fila.get("clase_hw")),
+            "siguiente": None if resultado == "ACEPTADA" else "repetir en un nodo de clase " + str(fila.get("clase_hw")),
         }
         return salida
 
@@ -603,44 +758,35 @@ class Nodo:
             except (OSError, ValueError):
                 pass
         raices = [self.dir / "ajenos"] + [Path(r) for r in self.cfg.get("ajenos_extra", [])]
-        # v0.4.3: primero las respuestas que el faro asignó a este nodo (solo decide el verificador sorteado);
-        # después, las de su misma clase de hardware, y al final el resto.
-        mia = publica(clave)
-        try:
-            asign = json.loads((self.dir / "asignadas.json").read_text()).get("asignaciones", {})
-        except (OSError, ValueError):
-            asign = {}
-        mias = {rid for rid, k in asign.items() if k == mia or (isinstance(k, list) and mia in k)}   # v0.5: panel de 3
-        filas = []
         for par, pub in sorted(pares.items()):
             for archivo in sorted(f for r in raices for f in (r / par).glob("*.jsonl")):
                 for fila in leer_jsonl(archivo):
-                    if fila.get("tipo") == "respuesta" and "firma" in fila:
-                        filas.append((pub, fila))
-        prioridad = lambda pf: (sha(canon(pf[1])) not in mias, clase_base(pf[1].get("clase_hw")) != clase_base(clase))
-        for pub, fila in sorted(filas, key=prioridad):
-            if hechas >= cuantas:
-                return hechas
-            huella = sha(canon(fila))
-            if huella in hechas_set:
-                continue
-            try:
-                salida = self.revisar(fila, clave, pub, por_nombre, umbral, ov, clase)
-            except FueraDePlazo:   # se salta (la revisa otro nodo) y cuenta como una de esta ronda
-                self.registrar(f"revisión de {fila.get('nodo')} ({fila.get('modelo')}) saltada: pasó de su tope de tiempo")
-                hechas_set.add(huella)
-                self.estado["verificadas"] = sorted(hechas_set)
-                hechas += 1
-                self.guardar_estado()
-                continue
-            if salida is None:
-                hechas_set.add(huella)
-                continue
-            anexar(self.dir / "verificaciones" / f"{hoy()}.jsonl", firmar(clave, salida))
-            hechas_set.add(huella)
-            self.estado["verificadas"] = sorted(hechas_set)
-            hechas += 1
-            self.guardar_estado()
+                    if hechas >= cuantas:
+                        return hechas
+                    if fila.get("tipo") != "respuesta" or "firma" not in fila:
+                        continue
+                    huella = sha(canon(fila))
+                    if huella in hechas_set:
+                        continue
+                    if es_dialogo(fila.get("prompt")) and not le_tocan_dialogos(self.generador(), fila, publica(clave)):
+                        continue   # sin apuntarla: si este nodo pasa a ser rápido, la verifica
+                    try:
+                        salida = self.revisar(fila, clave, pub, por_nombre, umbral, ov, clase)
+                    except FueraDePlazo:   # se salta (la revisa otro nodo) y cuenta como una de esta ronda
+                        self.registrar(f"revisión de {fila.get('nodo')} ({fila.get('modelo')}) saltada: pasó de su tope de tiempo")
+                        hechas_set.add(huella)
+                        self.estado["verificadas"] = sorted(hechas_set)
+                        hechas += 1
+                        self.guardar_estado()
+                        continue
+                    if salida is None:
+                        hechas_set.add(huella)
+                        continue
+                    anexar(self.dir / "verificaciones" / f"{hoy()}.jsonl", firmar(clave, salida))
+                    hechas_set.add(huella)
+                    self.estado["verificadas"] = sorted(hechas_set)
+                    hechas += 1
+                    self.guardar_estado()
         return hechas
 
     def votar_escaladas(self, clave, modelos, ov: str, clase: str, cuantas: int = 2) -> int:
@@ -668,7 +814,7 @@ class Nodo:
                 if fila.get("tipo") != "respuesta":
                     continue
                 rid = sha(canon(fila))
-                if rid not in pendientes:
+                if rid not in pendientes or (es_dialogo(fila.get("prompt")) and not le_tocan_dialogos(self.generador(), fila, mia)):
                     continue
                 try:
                     salida = self.revisar(fila, clave, pendientes[rid]["productor"], por_nombre, umbral, ov, clase)
@@ -713,11 +859,7 @@ class Nodo:
             return
         activo = info.get("activo") or {}
         man = activo.get("manifiesto") or {}
-        if man.get("motor") == "llamacpp" and self.cfg.get("sin_descargar_motores"):
-            # App de tienda (Microsoft Store): no baja ni ejecuta programas fuera del paquete; el motor
-            # nuevo llega con la siguiente versión de la app.
-            self.registrar("la red usa un motor nuevo: actualiza la app desde la tienda")
-        elif man.get("motor") == "llamacpp":
+        if man.get("motor") == "llamacpp":
             motor, version, h = mo.motor_del_nodo(activo, self.ollama, self.cfg["modelos"], self.dir, self.dir_pesos())
             self.ollama_sistema, self.ollama, self.motor_nombre, self.motor_huella = self.ollama, motor, version, h
         elif man.get("motor") == "ollama":
@@ -750,7 +892,7 @@ class Nodo:
             info = json.loads((self.dir / "motor.json").read_text())
         except (OSError, ValueError):
             return
-        if not info.get("candidatos") or not info.get("chain_id") or self.cfg.get("sin_descargar_motores"):
+        if not info.get("candidatos") or not info.get("chain_id"):
             return
         try:
             import nint_motor as mo
@@ -788,7 +930,7 @@ class Nodo:
             fd = os.open(cerrojo, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             os.write(fd, str(os.getpid()).encode()); os.close(fd)
         except FileExistsError:
-            if time.time() - cerrojo.stat().st_mtime < 3 * 3600:
+            if not cerrojo_huerfano(cerrojo) and time.time() - cerrojo.stat().st_mtime < 3 * 3600:
                 return {"saltado": "otro ciclo en marcha"}
             cerrojo.unlink(); return self.ciclo()
         resumen = {"hora": ahora()}
@@ -802,15 +944,12 @@ class Nodo:
             self.preparar_motor(resumen)
             if self.motor_nombre:
                 ov = self.motor_nombre
+            clase = clase_hardware(ov, self.motor_nombre, self.cfg.get("acelerador"))
             modelos = self.modelos_listos()
-            mac_metal = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
-            gpu = self.ollama.en_gpu(modelos[0]["nombre"]) if modelos and not self.motor_local and not mac_metal else None
-            clase = clase_hardware(ov, self.motor_nombre, gpu)
-            resumen["clase"] = clase
             resumen["modelos"] = [m["nombre"] for m in modelos]
             resumen["votos_escalada"] = self.votar_escaladas(clave, modelos, ov, clase)
-            resumen["verificadas"] = self.verificar_ajenas(clave, modelos, por_ciclo(self.cfg, clase, "verificar_por_ciclo"), ov, clase)
-            resumen["generadas"] = self.generar_propias(clave, modelos, por_ciclo(self.cfg, clase), ov, clase)
+            resumen["verificadas"] = self.verificar_ajenas(clave, modelos, int(self.cfg.get("verificar_por_ciclo", 2)), ov, clase)
+            resumen["generadas"] = self.generar_propias(clave, modelos, int(self.cfg.get("por_ciclo", 2)), ov, clase)
             self.evolucionar_motor(clave, resumen)
         except Exception as exc:
             resumen["error"] = f"{type(exc).__name__}: {exc}"
