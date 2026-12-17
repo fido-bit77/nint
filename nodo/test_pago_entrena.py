@@ -46,7 +46,8 @@ class PagoEntrena(Base):
         self.assertEqual(sin["resumen"]["credits"], {})
         self.assertEqual(con["resumen"]["credits"], {self.pub["a"]: 7, self.pub["b"]: 7})
         self.assertEqual(con["resumen"]["training"], {self.pub["a"]: 7, self.pub["b"]: 7})
-        self.assertIn(E.sha(E.s.canon(r)), E.cerrados([r], con))                         # no se vuelve a pagar
+        self.assertIn(E.sha(E.s.canon(r)), E.cerrados([r], con, {"pago_entrena": {"firmante": self.firmante}}))   # no se vuelve a pagar
+        self.assertNotIn(E.sha(E.s.canon(r)), E.cerrados([r], sin))                      # apagado: nada cambia
 
     def test_epoca_con_emision(self):
         import nint_epoca as E
