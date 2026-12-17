@@ -71,7 +71,7 @@ class Reserva(unittest.TestCase):
             self.assertEqual(res, {"p": espera} if espera else {})
             self.assertEqual(esc["creditos"], {}); self.assertEqual(esc["faltas"], [])          # sin doble crédito en U
             pagos, multas, est, _ = (lambda a: a)(E.pagos_emision(EM, 7, prev, {"n": normal("M")}, esc["creditos"],
-                                                                  esc["faltas"], res)) + (None,)
+                                                                  esc["faltas"], resueltas=res)) + (None,)
             if espera == "valida":
                 self.assertEqual(pagos["A"] + pagos["B"], x); self.assertEqual(pagos["M"], ref["M"])
                 self.assertEqual(est["reservas"], {})
@@ -83,7 +83,7 @@ class Reserva(unittest.TestCase):
 
     def test_reserva_sin_la_respuesta_en_la_epoca(self):   # se resuelve por escalada y la respuesta ya no llega
         _, _, est0, prev = ep(0, {"p": partida("pendiente", reparto={"B": 12, "A": 4})}, [])
-        pagos, _, est, _ = (lambda a: a + (None,))(E.pagos_emision(EM, 4, prev, {}, {}, [], {"p": "valida"}))
+        pagos, _, est, _ = (lambda a: a + (None,))(E.pagos_emision(EM, 4, prev, {}, {}, [], resueltas={"p": "valida"}))
         self.assertEqual(sum(pagos.values()), est0["reservas"]["p"]["x"]); self.assertIn("B", pagos)
 
     def test_piloto_sin_reservas(self):
