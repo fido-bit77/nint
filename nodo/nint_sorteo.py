@@ -61,6 +61,7 @@ from nint_nodo import firma_valida   # Ed25519 sobre el JSON canónico sin "firm
 
 F_MUESTRA = 50_000          # f = 0.05 en millonésimas
 MULTA_NORMAL, MULTA_COMPLETO = 29, 1
+MULTA_PILOTO = 21          # reglas v0.4.2 (min_clase 1): la que corre hoy en el piloto y en el arranque de la red definitiva
 ESPERA = 24                 # épocas sin veredicto del verificador asignado antes de pasar al siguiente
 PANEL = 3                   # v0.5: revisores de un panel mixto (clase con menos de min_clase dueños)
 
@@ -181,7 +182,8 @@ def liquidar(respuestas: list, verificaciones: list, faro: str, nodos: dict, mod
             verifs.setdefault(v.get("respuesta_sha256"), []).append(v)
     clases = clases_de(nodos, por_id.values(), [v for vs in verifs.values() for v in vs]) if v043 else {}
     todas_v = [v for vs in verifs.values() for v in vs]
-    cap = {n: capaces(m, nodos, por_id.values(), todas_v) for n, m in modelos.items()} if v043 else {}
+    cap = ({n: capaces(m, nodos, por_id.values(), todas_v) for n, m in modelos.items()} if v043 else
+           {n: capaces(dict(m, nombre=n), nodos, por_id.values(), todas_v) for n, m in modelos.items()})
 
     credits, fines, estado, activos = {}, {}, {}, set()
     for rid in sorted(por_id):
@@ -201,6 +203,9 @@ def liquidar(respuestas: list, verificaciones: list, faro: str, nodos: dict, mod
         vs = [v for v in verifs.get(rid, []) if v.get("clave_publica") != autor and v.get("clave_publica") in nodos
               and dueno(v.get("clave_publica")) != dueno(autor)]
         misma = [v for v in vs if clase_base(v.get("clase_hw")) == clase]
+        if not v043:   # v0.4.2: solo cuenta quien puede correr el modelo; misma clase = misma clase_hw exacta
+            vs = [v for v in vs if v.get("clave_publica") in cap[r["modelo"]]]
+            misma = [v for v in vs if v.get("clase_hw") == r.get("clase_hw")]
         if muestra and not v043:
             if any(v["resultado"] == "RECHAZADA" for v in misma):
                 decision = "falta"
@@ -285,7 +290,7 @@ def liquidar(respuestas: list, verificaciones: list, faro: str, nodos: dict, mod
                 credits[k] = credits.get(k, 0) + x
                 activos.add(k)
         elif e["decision"] == "falta":
-            fines[autor] = fines.get(autor, 0) + u * (MULTA_COMPLETO if e["completo"] else MULTA_NORMAL)
+            fines[autor] = fines.get(autor, 0) + u * (MULTA_COMPLETO if e["completo"] else MULTA_NORMAL if v043 else MULTA_PILOTO)
         if e["decision"] in ("valida", "pendiente", "retenida"):
             activos.add(autor)
     idle = sorted(n for n, d in nodos.items() if d.get("prestado") and n not in activos)

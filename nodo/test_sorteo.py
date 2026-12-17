@@ -51,7 +51,7 @@ class Sorteo(Base):
         self.assertEqual(out["resumen"]["fines"], {self.pub["prestado"]: u * 1})      # X_c = r_e en muestreo completo
         self.assertEqual(out["resumen"]["idle"], [self.pub["ocioso"]])
 
-    def test_muestra_normal_y_multa_29(self):
+    def test_muestra_normal_y_multa_21(self):   # reglas de hoy (min_clase 1): 21 x U; la v0.4.3 multa 29 x U
         rs = [self.resp("a", i) for i in range(400)]
         out = s.liquidar(rs, [], "faro", self.nodos, MODELOS)
         n = out["en_muestra"]
@@ -59,7 +59,7 @@ class Sorteo(Base):
         muestra = [r for r in rs if s.en_muestra("faro", hashlib.sha256(canon(r)).hexdigest())]
         vs = [self.verif("b", muestra[0], "RECHAZADA")]
         out = s.liquidar(rs, vs, "faro", self.nodos, MODELOS)
-        self.assertEqual(out["resumen"]["fines"], {self.pub["a"]: 29 * s.unidades(CFG, 20, 10)})
+        self.assertEqual(out["resumen"]["fines"], {self.pub["a"]: s.MULTA_PILOTO * s.unidades(CFG, 20, 10)})
 
     def test_firmas_falsas_no_cuentan(self):
         r = self.resp("prestado", 0)
