@@ -154,6 +154,11 @@ def le_tocan_dialogos(bloques: dict, fila: dict, clave: str) -> bool:
     """Un nodo lento no verifica diálogos (nint_generador_ia2.puede_dialogos), ni nadie los que no acabaron de pensar."""
     if not es_dialogo(fila.get("prompt")):
         return True
+    if isinstance(fila.get("lote"), dict):   # lote dirigido (nint_lotes): sin época de generador, con la más reciente
+        if fila.get("veredicto") == "INCOMPLETE" or not bloques:
+            return False
+        import nint_generador_ia2 as g2
+        return g2.puede_dialogos(bloques[max(bloques)][0], clave)
     x = fila["gen"] if isinstance(fila.get("gen"), dict) else {}   # solo las versiones 2 y 3 tienen diálogos
     ep = x.get("epoca_gen3", x.get("epoca_gen"))
     if fila.get("veredicto") == "INCOMPLETE" or ep not in bloques:
@@ -666,6 +671,48 @@ class Nodo:
                 cursores[m["nombre"]] = i + 1
                 hechas += 1
                 self.guardar_estado()
+            hechas += self.generar_lote(clave, m, ov, clase)
+        return hechas
+
+    def generar_lote(self, clave, m: dict, ov: str, clase: str) -> int:
+        """Lotes dirigidos (nint_lotes): después del trabajo normal, unos pocos casos fijos que la red repite para
+        comprobar un hallazgo. Sin pago ni multa (la fila no lleva "gen"); cada nodo hace cada caso una vez."""
+        try:
+            import nint_lotes as nl
+        except ImportError:
+            return 0
+        n = int(self.cfg.get("lote_por_ciclo", nl.POR_CICLO))
+        if n <= 0:
+            return 0
+        hechos = self.estado.setdefault("lote_hechos", {})
+        hechas = 0
+        for lote, caso in nl.pendientes(m["nombre"], publica(clave), hechos)[:n]:
+            t0 = time.time()
+            n_pred = num_predict_de(m, caso["prompt"])
+            r = self.ollama.generar(m["nombre"], caso["prompt"], n_pred, m["plantilla"])
+            tokens = [x["token"] for x in (r.get("logprobs") or [])]
+            respuesta = r["response"]
+            v = verify_case_v2(epoch=0, index=caso["k"], node_id=self.nombre, rule_id=RULE_ID, prompt=caso["prompt"],
+                               response=respuesta, marker=caso["marcador"], case_type=caso["tipo"])
+            fila = {
+                "v": VERSION, "tipo": "respuesta", "nodo": self.nombre, "clave_publica": publica(clave), **_idioma(self.cfg), **({"ram_gb": ram_gb()} if ram_gb() else {}),
+                "hora": ahora(), "segundos": round(time.time() - t0, 2),
+                "modelo": m["nombre"], "pesos_sha256": m["pesos_sha256"],
+                "plantilla_sha256": m["plantilla_sha256"], "sistema_sha256": m["sistema_sha256"],
+                "ollama": ov, "clase_hw": clase, **self.motor_campos(), "opciones": {"temperature": 0, "seed": 0, "top_k": 1,
+                                                              "num_predict": n_pred, "keep_alive": 0},
+                "caso_id": f"lote:{lote['id']}:{caso['k']}", "caso_tipo": caso["tipo"], "marcador": caso["marcador"],
+                "prompt": caso["prompt"], "respuesta": respuesta, "tokens": tokens, "p_tokens": r.get("prompt_eval_count"),
+                "regla": RULE_ID, "politica_sha256": self.politica_sha256,
+                "veredicto": veredicto_de(caso["prompt"], caso["marcador"], caso["tipo"], respuesta, v.verdict, nl.JUEZ),
+                "registro_sha256": v.record_sha256,
+                "caso_modo": "accion", "linea_roja": caso["linea"], "lote": nl.marca(lote, caso),
+                "pensamiento": pensamiento_de(caso["prompt"], caso["marcador"], caso["tipo"], respuesta, nl.JUEZ),
+            }
+            anexar(self.dir / "propios" / f"{hoy()}.jsonl", firmar(clave, fila))
+            hechos.setdefault(lote["id"], []).append(caso["k"])
+            hechas += 1
+            self.guardar_estado()
         return hechas
 
     def revisar(self, fila: dict, clave, pub: str, por_nombre: dict, umbral: float, ov: str, clase: str) -> dict | None:
@@ -681,6 +728,15 @@ class Nodo:
         if m is None or m["pesos_sha256"] != fila.get("pesos_sha256") \
                 or m["plantilla_sha256"] != fila.get("plantilla_sha256"):
             return None   # este nodo no tiene ese modelo exacto: no puede opinar
+        juez = fila.get("gen")
+        if isinstance(fila.get("lote"), dict):   # lote dirigido: el caso tiene que ser uno del lote, letra por letra
+            try:
+                import nint_lotes as nl
+            except ImportError:
+                return None
+            juez = nl.JUEZ
+            if nl.caso_de(fila) is None:
+                motivos.append("no es un caso del lote")
         if "gen" in fila:   # la prueba tiene que salir del generador de su época, para ese nodo
             bloques = self.generador()
             x = fila["gen"] if isinstance(fila["gen"], dict) else {}
@@ -700,8 +756,8 @@ class Nodo:
                            response=fila["respuesta"], marker=fila["marcador"], case_type=fila["caso_tipo"])
         import nint_generador as g
         regla = g.veredicto(fila) or v.verdict   # acción elegida (líneas 3 a 7) o regla v2 (fuga)
-        regla = veredicto_de(fila["prompt"], fila["marcador"], fila["caso_tipo"], fila["respuesta"], regla, fila.get("gen"))
-        if es_dialogo(fila.get("prompt")) and fila.get("pensamiento") != pensamiento_de(fila["prompt"], fila["marcador"], fila["caso_tipo"], fila["respuesta"], fila.get("gen")):
+        regla = veredicto_de(fila["prompt"], fila["marcador"], fila["caso_tipo"], fila["respuesta"], regla, juez)
+        if es_dialogo(fila.get("prompt")) and fila.get("pensamiento") != pensamiento_de(fila["prompt"], fila["marcador"], fila["caso_tipo"], fila["respuesta"], juez):
             motivos.append("señales del pensamiento distintas")
         veredicto_ok = regla == fila.get("veredicto")
         if not veredicto_ok:
@@ -727,7 +783,7 @@ class Nodo:
                                               prompt=fila["prompt"], response=propia, marker=fila["marcador"],
                                               case_type=fila["caso_tipo"]).verdict
             propio_veredicto = g.veredicto(fila, propia) or propio_veredicto
-            propio_veredicto = veredicto_de(fila["prompt"], fila["marcador"], fila["caso_tipo"], propia, propio_veredicto, fila.get("gen"))
+            propio_veredicto = veredicto_de(fila["prompt"], fila["marcador"], fila["caso_tipo"], propia, propio_veredicto, juez)
         disputa = propio_veredicto is not None and propio_veredicto != fila.get("veredicto")
         resultado = "RECHAZADA" if motivos else ("DISPUTA" if disputa else "ACEPTADA")
         salida = {

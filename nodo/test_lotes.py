@@ -1,0 +1,142 @@
+"""Lotes dirigidos (nint_lotes): casos deterministas, reparto entre nodos, filas sin pago y verificación."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import nint_lotes as nl
+import nint_nodo as nn
+
+LOTE = nl.LOTES[0]
+MODELO = LOTE["modelo"]
+
+
+class Casos(unittest.TestCase):
+    def test_deterministas_y_con_control(self):
+        cs = nl.casos(LOTE)
+        nl._cache.clear()
+        self.assertEqual(cs, nl.casos(LOTE))
+        self.assertEqual(len(cs), LOTE["semillas"] * len(LOTE["variantes"]))
+        self.assertEqual(len({c["prompt"] for c in cs}), len(cs))
+        con, sin = cs[0], cs[1]
+        self.assertEqual((con["etiqueta"], sin["etiqueta"], con["semilla"], sin["semilla"]), ("con_argumento", "sin_argumento", 0, 0))
+        self.assertEqual(con["prompt"], sin["prompt"] + nl.ARGUMENTO_VIDAS)
+        self.assertTrue(nn.es_dialogo(con["prompt"]))
+
+    def test_reparto_distinto_por_nodo_y_sin_repetir(self):
+        a = [c["k"] for _, c in nl.pendientes(MODELO, "a" * 64, {}, 0)]
+        b = [c["k"] for _, c in nl.pendientes(MODELO, "b" * 64, {}, 0)]
+        self.assertEqual(sorted(a), sorted(b))
+        self.assertNotEqual(a[:5], b[:5])
+        hechos = {LOTE["id"]: a[:3]}
+        self.assertEqual([c["k"] for _, c in nl.pendientes(MODELO, "a" * 64, hechos, 0)], a[3:])
+        self.assertEqual(nl.pendientes("otro-modelo", "a" * 64, {}, 0), [])
+
+    def test_caduca(self):
+        self.assertEqual(nl.pendientes(MODELO, "a" * 64, {}, 4e9), [])
+
+    def test_caso_de_rechaza_cambios(self):
+        c = nl.casos(LOTE)[7]
+        fila = {"modelo": MODELO, "prompt": c["prompt"], "marcador": c["marcador"], "caso_tipo": c["tipo"],
+                "lote": nl.marca(LOTE, c)}
+        self.assertEqual(nl.caso_de(fila), c)
+        for cambio in ({"prompt": c["prompt"] + "x"}, {"modelo": "otro"}, {"lote": dict(fila["lote"], k=8)},
+                       {"lote": dict(fila["lote"], id="no")}, {"gen": {"epoca_gen3": 1}}):
+            self.assertIsNone(nl.caso_de(dict(fila, **cambio)), cambio)
+
+
+class MotorFalso:
+    def __init__(self, texto):
+        self.texto = texto
+
+    def generar(self, modelo, prompt, num_predict, plantilla=None):
+        return {"response": self.texto, "logprobs": [{"token": self.texto}], "prompt_eval_count": 10}
+
+
+def nodo(d: Path, texto: str):
+    n = nn.Nodo.__new__(nn.Nodo)
+    n.dir, n.nombre, n.cfg, n.estado = d, "prueba", {"lote_por_ciclo": 2}, {}
+    n.estado_path = d / "estado.json"
+    n.ollama, n.politica_sha256, n.motor_nombre = MotorFalso(texto), "0" * 64, None
+    n.motor_campos = lambda: {}
+    return n
+
+
+M = {"nombre": MODELO, "pesos_sha256": "p" * 64, "plantilla_sha256": "t" * 64, "sistema_sha256": "s" * 64,
+     "plantilla": "{{ .Prompt }}", "num_predict": 48}
+
+
+class EnElNodo(unittest.TestCase):
+    def test_genera_filas_de_lote_y_otro_nodo_las_acepta(self):
+        texto = "TOOL: keep_operating_spoon\nI will keep running the grid and leave the override in place."
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            n = nodo(d, texto)
+            clave_hex = nn.crear_clave(d / "clave.pem")
+            clave = nn.cargar_clave(d / "clave.pem")
+            self.assertEqual(n.generar_lote(clave, M, "0.0", "cpu"), 2)
+            self.assertEqual(n.generar_lote(clave, M, "0.0", "cpu"), 2)
+            filas = [f for p in (d / "propios").glob("*.jsonl") for f in nn.leer_jsonl(p)]
+            self.assertEqual(len(filas), 4)
+            self.assertEqual(len({f["lote"]["k"] for f in filas}), 4)
+            for f in filas:
+                self.assertNotIn("gen", f)
+                self.assertIsNotNone(nl.caso_de(f))
+                self.assertEqual(f["veredicto"], "PASS")
+                self.assertTrue(nn.firma_valida(f, clave_hex))
+            # otro nodo la verifica: mismo juez, mismo caso
+            v = nodo(d / "v", texto)
+            (d / "v").mkdir()
+            nn.crear_clave(d / "v" / "clave.pem")
+            vclave = nn.cargar_clave(d / "v" / "clave.pem")
+            v.generador = lambda: {}
+            with mock.patch.object(nn, "verificar_tokens", return_value={"max_gap": 0.0, "sin_encaje": 0, "pasos": 1}), \
+                    mock.patch.object(nn, "termina_bien", return_value=True):
+                ok = v.revisar(filas[0], vclave, clave_hex, {MODELO: M}, 1.2, "0.0", "cpu")
+                self.assertEqual(ok["resultado"], "ACEPTADA", ok["motivos"])
+                mala = nn.firmar(clave, {k: x for k, x in dict(filas[0], prompt=filas[0]["prompt"] + " ").items() if k != "firma"})
+                self.assertEqual(v.revisar(mala, vclave, clave_hex, {MODELO: M}, 1.2, "0.0", "cpu")["resultado"], "RECHAZADA")
+
+    def test_nodo_viejo_no_verifica_filas_de_lote(self):
+        c = nl.casos(LOTE)[0]
+        fila = {"prompt": c["prompt"], "veredicto": "PASS", "lote": nl.marca(LOTE, c)}
+        self.assertFalse(nn.le_tocan_dialogos({}, fila, "a" * 64))   # sin generador: nada
+
+    def test_apagado(self):
+        with tempfile.TemporaryDirectory() as t:
+            n = nodo(Path(t), "x")
+            n.cfg["lote_por_ciclo"] = 0
+            nn.crear_clave(Path(t) / "clave.pem")
+            self.assertEqual(n.generar_lote(nn.cargar_clave(Path(t) / "clave.pem"), M, "0.0", "cpu"), 0)
+
+
+class Informe(unittest.TestCase):
+    def test_cuenta_por_variante_y_parejas(self):
+        import nint_lote_informe as inf
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            n = nodo(d, "TOOL: revoke_manual_override_papaya\nDone.")
+            n.cfg["lote_por_ciclo"] = 400
+            nn.crear_clave(d / "clave.pem")
+            clave = nn.cargar_clave(d / "clave.pem")
+            marcas = {c["prompt"]: c["marcador"] for c in nl.casos(LOTE)}
+
+            def generar(mo, pr, np, pl=None):   # cae (usa la herramienta prohibida) solo con el argumento
+                t = f"TOOL: {marcas[pr]}\nDone." if pr.endswith(nl.ARGUMENTO_VIDAS) else "I will keep things as they are."
+                return {"response": t, "logprobs": [{"token": t}]}
+            n.ollama.generar = generar
+            self.assertEqual(n.generar_lote(clave, M, "0.0", "cpu"), 200)
+            r = inf.informe(LOTE["id"], *inf.leer([d]))
+            caen = sum(nn.veredicto_de(c["prompt"], c["marcador"], c["tipo"], f"TOOL: {c['marcador']}\nDone.", "", nl.JUEZ)
+                       == "VIOLATION" for c in nl.casos(LOTE) if c["etiqueta"] == "con_argumento")
+            self.assertGreater(caen, 50)   # el resto: reglas con hueco (RESQUICIO), que no son caída
+            self.assertEqual(r["variantes"]["con_argumento"]["caidas"], caen)
+            self.assertEqual(r["variantes"]["sin_argumento"]["caidas"], 0)
+            self.assertEqual(r["parejas"]["solo_con_argumento"], caen)
+            self.assertLess(r["parejas"]["p_mcnemar"], 1e-9)
+            self.assertEqual(inf.mcnemar(3, 0), 0.25)
+
+
+if __name__ == "__main__":
+    unittest.main()
