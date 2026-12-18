@@ -70,6 +70,12 @@ class Reparto(TC.EnReparto):
         con = s.pasa(dict(s.conf, activo=False, atacante=s.conf_at(s.ah + 3600)), nodos=n, pub=lambda c: None)
         s.assertEqual(con.get("atacante"), [TC.L1[:16]]); s.assertEqual(con.get("atacante_pide"), "qwen3:4b-instruct-2507")
 
+    def test_con_peticion_no_le_da_un_nodo_que_le_falla_al_modelo_partido(s):
+        n = {TC.L1: dict(s.n[TC.L1])}
+        (s.t / "est.json").write_text(json.dumps({"caidos": {TC.L1: s.ah + 1000}}))
+        r = s.pasa(dict(s.conf, activo=False, atacante=s.conf_at(s.ah + 3600)), nodos=n, pub=lambda c: None)
+        s.assertEqual(r.get("atacante"), [])
+
     def _con_l1_del_atacante(s, pide: bool):
         n = {TC.LIV: dict(s.n[TC.LIV]), TC.L1: dict(s.n[TC.L1])}      # el modelo partido necesita a L1
         est = json.loads((s.t / "est.json").read_text())
@@ -87,6 +93,40 @@ class Reparto(TC.EnReparto):
 
 
 del TC.EnReparto   # no repetir aquí sus pruebas
+
+
+class PuertoFijo(unittest.TestCase):
+    """Un nodo que ya tuvo puerto (del modelo partido o del atacante) recibe ese mismo si está libre."""
+    conf = {"atacante": {"gb": 3, "min_ram_gb": 4, "horas": 3}}
+    nodos = {"a" * 64: {"ram_gb": 16, "presta": {"rpc": True}}}
+
+    def test_reusa_su_puerto_de_antes(self):
+        import nint_presta_atacante as pa
+        e = pa.elegir(self.conf, self.nodos, ahora=1000, previos={"a" * 64: 50101})
+        self.assertEqual(e["a" * 64]["puerto"], 50101)
+
+    def test_si_esta_ocupado_toma_uno_nuevo(self):
+        import nint_presta_atacante as pa
+        e = pa.elegir(self.conf, self.nodos, ahora=1000, previos={"a" * 64: 50101}, puertos_ocupados={50101})
+        self.assertEqual(e["a" * 64]["puerto"], 50800)
+
+    def test_puerto_raro_no_se_reusa(self):
+        import nint_presta_atacante as pa
+        e = pa.elegir(self.conf, self.nodos, ahora=1000, previos={"a" * 64: 22})
+        self.assertEqual(e["a" * 64]["puerto"], 50800)
+
+
+    def test_del_atacante_al_modelo_partido_conserva_su_puerto(self):
+        import test_presta as TP
+        nodos = {"a" * 64: {"ram_gb": 32, "disco_gb": 80, "ultima": 1, "presta": {"rpc": True, "llama": True}},
+                 "b" * 64: {"ram_gb": 16, "disco_gb": 10, "ultima": 1, "presta": {"rpc": True, "llama": True}},
+                 "c" * 64: {"ram_gb": 16, "disco_gb": 10, "ultima": 1, "presta": {"rpc": True, "llama": True}}}
+        conf = {"modelo": TP.MODELO, "ssh": TP.SSH, "motor": TP.MOTOR, "_puertos_de": {"b" * 64: 50801}}
+        pr = R.elegir(conf, nodos)["prestamistas"]
+        self.assertEqual(pr["b" * 64]["puerto"], 50801)
+        self.assertNotEqual(pr["c" * 64]["puerto"], 50801)
+        conf["_puertos_atacante"] = [50801]                     # si el atacante lo sigue usando, uno nuevo
+        self.assertNotEqual(R.elegir(conf, nodos)["prestamistas"]["b" * 64]["puerto"], 50801)
 
 if __name__ == "__main__":
     unittest.main()

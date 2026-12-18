@@ -218,7 +218,7 @@ def publicar(conf: dict, llaves: Path = LLAVES, publico: Path = PUBLICO, llaves_
     grandes = set(conf.get("prestamistas", {})) | {x.get("clave") for x in (coord, conf.get("reserva") or {})}
     atac = {k: p for k, p in sorted((conf.get("_atacante") or {}).items()) if k not in grandes}   # el grande manda
     for pub, p in atac.items():
-        assert int(p["puerto"]) in PUERTOS_ATACANTE, p["puerto"]
+        assert 50100 <= int(p["puerto"]) <= 50999, p["puerto"]   # 508xx, o el puerto fijo que el nodo ya tenía
         filas.append(f'restrict,port-forwarding,permitlisten="127.0.0.1:{int(p["puerto"])}",command="/bin/false" '
                      f'{ssh_de_hex(pub)} nint-{pub[:8]}')
     orden = {"v": 1, "activo": bool(conf.get("activo", True)), "min_ram_gb": conf.get("min_ram_gb", 8),
@@ -418,13 +418,20 @@ def elegir(conf: dict, nodos: dict, horas_prestamo: float = 24, ahora: float | N
     if coord_fijo and coord_fijo in nodos and coord_fijo not in fuera and puede(nodos[coord_fijo], "llama"):
         coord = coord_fijo
     viejos = conf.get("prestamistas", {})
-    usados = {int(p["puerto"]) for k, p in viejos.items() if k in nodos}
+    usados = {int(p["puerto"]) for k, p in viejos.items() if k in nodos} | {int(x) for x in conf.get("_puertos_atacante") or ()}
     libres = (x for x in range(50101, 51000) if x not in usados)
+    puerto_de = conf.get("_puertos_de") or {}
     prest = {}
     for k, d in sorted(nodos.items()):
         if k == coord or k in fuera or d.get("ram_gb", 0) < min_ram or not puede(d, "rpc"):
             continue
-        puerto = int(viejos[k]["puerto"]) if k in viejos else next(libres)
+        if k in viejos:
+            puerto = int(viejos[k]["puerto"])
+        elif 50101 <= int(puerto_de.get(k, 0)) <= 50999 and int(puerto_de[k]) not in usados:
+            puerto = int(puerto_de[k])      # el que tuvo antes (p. ej. con el atacante): su nint_presta no nota cambios
+        else:
+            puerto = next(libres)
+        usados.add(puerto)
         prest[k] = {"puerto": puerto, "memoria_gb": presta_gb(k, d), "hasta": int(ahora + horas_prestamo * 3600)}
     nueva = {k: v for k, v in conf.items() if k not in ("prestamistas", "coordinador", "_propuesta")}
     nueva["prestamistas"] = prest
@@ -763,7 +770,7 @@ def repuestos(conf: dict, est: dict, pub: dict, nodos: dict, caidos: dict, ahora
         cands = [k for k in cands if k not in quiere]
     if not cands:
         return {}
-    usados = {int(p["puerto"]) for p in pr.values()}
+    usados = {int(p["puerto"]) for p in pr.values()} | {int(x) for x in conf.get("_puertos_atacante") or ()}
     libres = iter(x for x in range(50101, 50800) if x not in usados)
     puertos = {k: int(antes[k]["puerto"]) if k in antes else None for k in cands}
     for k in sorted(cands):
@@ -964,7 +971,9 @@ def _auto_todo(conf: dict, simulacro: bool = True, nodos: dict | None = None, ah
     # nodos que ya tiene: se reparte con los demás o espera a que termine.
     suyos = set(tiene) if pide else set()
     try:
-        linea = _auto({**conf, "_del_atacante": sorted(set(tiene) | set(sale))}, False,
+        linea = _auto({**conf, "_del_atacante": sorted(set(tiene) | set(sale)),
+                       "_puertos_atacante": sorted({int(x["puerto"]) for x in list(tiene.values()) + list(sale.values())}),
+                       "_puertos_de": {k: int(x) for k, x in (est.get("puerto_de") or {}).items() if k not in tiene and k not in sale}}, False,
                       {k: d for k, d in nodos.items() if k not in atascados and k not in suyos}, ahora, publicar_fn=pub_grande,
                       vivo_fn=vivo_fn, **resto)
     except _Espera as e:
@@ -1008,11 +1017,13 @@ def _atacante(conf, est, nodos, tiene, sale, quiere, ahora, estado_f, publicar_f
         for k, p in tiene.items():
             if ahora - p["desde"] > pa.MIN_TUNEL_S and not vivo_fn(int(p["puerto"])):
                 caidos[k] = ahora + pa.HORAS_CAIDO * 3600
-        del_grande = {k for v in (est.get("completos") or {}).values() for k in v} \
-            | set(vigentes(est.get("caidos") or {}, nodos, ahora))     # quien puede dirigir, y los que le fallan
+        dirigen = {k for v in (est.get("completos") or {}).values() for k in v}     # quien puede dirigir el modelo partido
+        fallan = set(vigentes(est.get("caidos") or {}, nodos, ahora))             # los que le fallan al modelo partido
+        del_grande = dirigen | fallan
         # con petición vigente, el atacante también puede usar los que podrían dirigir el modelo partido (sin quitárselos
         # si ya los usa: «grande» sigue fuera) y los que el modelo partido querría pero aún no tiene
-        no = grande | set(sale) | set(caidos) | set(conf.get("fuera") or []) | (set() if pide else quiere | del_grande)
+        # (un nodo que le falla al modelo partido tampoco le sirve al atacante: queda fuera siempre)
+        no = grande | set(sale) | set(caidos) | fallan | set(conf.get("fuera") or []) | (set() if pide else quiere | dirigen)
         cerca = {k: d for k, d in nodos.items() if d.get("ultima", 0) >= ahora - HORAS_SENAL * 3600}
         if conf.get("carga"):
             import nint_carga as nc
@@ -1020,10 +1031,15 @@ def _atacante(conf, est, nodos, tiene, sale, quiere, ahora, estado_f, publicar_f
             lib = {k: nc.libre_gb(k, d, trab, "atacante", ahora=ahora) for k, d in cerca.items()}
             cerca = {k: dict(d, ram_gb=lib[k] + pa.RESERVA_GB) for k, d in cerca.items() if lib[k] >= 1}
         vig = {k: p for k, p in tiene.items() if k not in no and k in cerca}
-        ocupados = {int(x["puerto"]) for x in sale.values()}
+        ocupados = {int(x["puerto"]) for x in sale.values()} \
+            | {int(p["puerto"]) for p in ((pub.get("prestamistas") or {}).values() if pub.get("activo") else ()) if "puerto" in p}
+        # el último puerto de cada nodo (modelo partido o atacante): se le vuelve a dar el mismo
+        previos = dict(est.get("puerto_de") or {})
+        previos.update({k: int(p["puerto"]) for k, p in ((pub.get("prestamistas") or {}).items()) if "puerto" in p})
+        previos.update({k: int(p["puerto"]) for k, p in tiene.items()})
         # Mientras los que hay basten, no se cambian por otros: cambiar corta al atacante.
-        nuevo = (pa.elegir(conf, {k: cerca[k] for k in vig}, no, ahora, vig, ocupados) if vig else None) \
-            or pa.elegir(conf, cerca, no, ahora, vig, ocupados) or {}
+        nuevo = (pa.elegir(conf, {k: cerca[k] for k in vig}, no, ahora, vig, ocupados, previos) if vig else None) \
+            or pa.elegir(conf, cerca, no, ahora, vig, ocupados, previos) or {}
         nuevo = {k: dict(p, desde=tiene.get(k, {}).get("desde", ahora)) for k, p in nuevo.items()}
         if set(nuevo) == set(tiene) and min((p["hasta"] for p in tiene.values()), default=ahora + 9e9) - ahora > 3600:
             nuevo = tiene
@@ -1038,8 +1054,11 @@ def _atacante(conf, est, nodos, tiene, sale, quiere, ahora, estado_f, publicar_f
             cf.update(activo=False, prestamistas={})
         publicar_fn({**cf, "_atacante": nuevo, "_solo_atacante": True})
         sale.update({k: {"puerto": p["puerto"], "desde": ahora} for k, p in tiene.items() if k not in nuevo})
-    antes = {k: est.get(k) for k in ("atacante", "atacante_sale", "atacante_caidos")}
-    est.update(atacante=nuevo, atacante_sale=sale, atacante_caidos=caidos)
+    antes = {k: est.get(k) for k in ("atacante", "atacante_sale", "atacante_caidos", "puerto_de")}
+    puerto_de = dict(est.get("puerto_de") or {})
+    puerto_de.update({k: int(p["puerto"]) for k, p in ((pub.get("prestamistas") or {}).items()) if "puerto" in p})
+    puerto_de.update({k: int(p["puerto"]) for k, p in nuevo.items()})
+    est.update(atacante=nuevo, atacante_sale=sale, atacante_caidos=caidos, puerto_de=puerto_de)
     if antes != {k: est[k] for k in antes}:
         tmp = estado_f.with_suffix(".tmp"); tmp.write_text(json.dumps(est, indent=1)); tmp.replace(estado_f)
     if a:
