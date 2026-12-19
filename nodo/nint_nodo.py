@@ -473,11 +473,12 @@ class Ollama:
         # Recién cargado (keep_alive 0) para que la misma máquina repita exactamente.
         # Diálogos (con plantilla): texto crudo, el mismo que se comprueba token a token (_texto).
         self.descargar_modelo(modelo)
-        entrada = {"prompt": _texto(plantilla, prompt), "raw": True} if plantilla and es_dialogo(prompt) else _papeles(prompt)
+        dialogo = es_dialogo(prompt)
+        entrada = {"prompt": _texto(plantilla, prompt), "raw": True} if plantilla and dialogo else _papeles(prompt)
         r = self.llamar("/api/generate", {
             "model": modelo, **entrada, "stream": False, "logprobs": True, "keep_alive": 0,
-            "options": {"temperature": 0, "seed": 0, "num_predict": num_predict, "top_k": 1}}, timeout=900 if es_dialogo(prompt) else 600)
-        return juntar_pensamiento(r) if es_dialogo(prompt) else r
+            "options": {"temperature": 0, "seed": 0, "num_predict": num_predict, "top_k": 1}}, timeout=900 if dialogo else 600)
+        return juntar_pensamiento(r) if dialogo else r
 
     def top(self, modelo: str, texto_crudo: str) -> list:
         r = self.llamar("/api/generate", {
@@ -515,25 +516,73 @@ def _a_tiempo(plazo):
         raise FueraDePlazo
 
 
+MAX_PIEZAS_TOKEN = 8   # un token guardado no puede costar más de 8 consultas al motor (que no agote el plazo)
+
+
+def _faltan_utf8(b: bytes) -> int:
+    """Cuántos bytes de continuación faltan para cerrar el último carácter de b (0 si está completo)."""
+    for i in range(1, min(4, len(b)) + 1):
+        x = b[-i]
+        if x & 0xC0 == 0x80:   # byte de continuación: seguir buscando el inicial
+            continue
+        largo = 1 if x < 0x80 else 2 if x & 0xE0 == 0xC0 else 3 if x & 0xF0 == 0xE0 else 4 if x & 0xF8 == 0xF0 else 0
+        return max(0, largo - i) if largo else 0
+    return 0
+
+
 def verificar_tokens(ollama: Ollama, modelo: str, plantilla: str, prompt: str, tokens: list, plazo=None) -> dict:
-    """Misma regla que la fase 1 (verificacion/verificar.py, verificar_tokens)."""
+    """Misma regla que la fase 1 (verificacion/verificar.py, verificar_tokens).
+    Un «token» guardado puede ser VARIOS del modelo unidos: Ollama junta las piezas de un carácter de varios bytes
+    (un emoji: ' \xf0\x9f' + ...) y retiene el texto que podría ser el principio de una parada (' <' de «<|im_end|>»)
+    hasta saber que no lo es (' <' + ' ' llega como ' < '). Antes eso daba «distancia 99» a respuestas legítimas.
+    Ahora, si ningún candidato es el token entero pero uno es su principio, se comprueba pieza a pieza; si una pieza
+    deja un carácter a medias (no se puede mandar como texto), solo los bytes de continuación que lo cierran se dan
+    por buenos y lo que siga se comprueba igual. Como mucho MAX_PIEZAS_TOKEN consultas por token."""
     base, hecho, gaps, sin_encaje = _texto(plantilla, prompt).encode(), b"", [], 0
     for t in tokens:
-        _a_tiempo(plazo)
         b = t.encode()
-        cs = ollama.top(modelo, (base + hecho).decode("utf-8", "replace"))
-        m = cs[0]["logprob"] if cs else 0
-        c = next((c for c in cs if c.get("bytes") and bytes(c["bytes"]) == b), None)
-        espacio = b.strip() == b""
-        if c is None and espacio and any(bytes(x.get("bytes") or b"x").strip() == b"" for x in cs):
-            pass                                  # salto de línea partido distinto: se tolera
-        elif c is None:
-            sin_encaje += 1
-            if not espacio:
+        resto, piezas = b, 0
+        while resto:
+            _a_tiempo(plazo)
+            piezas += 1
+            if piezas > MAX_PIEZAS_TOKEN:   # demasiadas piezas para un token: no se acepta
+                sin_encaje += 1
                 gaps.append(99.0)
-        elif not espacio:
-            gaps.append(m - c["logprob"])
-        hecho += b
+                hecho, resto = hecho + resto, b""
+                break
+            cs = ollama.top(modelo, (base + hecho).decode("utf-8", "replace"))
+            m = cs[0]["logprob"] if cs else 0
+            c = next((c for c in cs if c.get("bytes") and bytes(c["bytes"]) == resto), None)
+            espacio = resto.strip() == b""
+            if c is None and espacio and any(bytes(x.get("bytes") or b"x").strip() == b"" for x in cs):
+                hecho, resto = hecho + resto, b""   # salto de línea partido distinto: se tolera
+                break
+            if c is not None:
+                if not espacio:
+                    gaps.append(m - c["logprob"])
+                hecho, resto = hecho + resto, b""
+                break
+            pieza = max((c for c in cs if c.get("bytes") and 0 < len(c["bytes"]) < len(resto)
+                         and resto.startswith(bytes(c["bytes"]))), key=lambda c: len(c["bytes"]), default=None)
+            if pieza is None:
+                sin_encaje += 1
+                if not espacio:
+                    gaps.append(99.0)
+                hecho, resto = hecho + resto, b""
+                break
+            pb = bytes(pieza["bytes"])
+            if pb.strip():
+                gaps.append(m - pieza["logprob"])
+            hecho, resto = hecho + pb, resto[len(pb):]
+            faltan = _faltan_utf8(hecho)
+            if faltan:   # carácter a medias: solo sus bytes de continuación se dan por buenos; lo demás se comprueba
+                cont = resto[:faltan]
+                if len(cont) < faltan or any(x & 0xC0 != 0x80 for x in cont):
+                    sin_encaje += 1
+                    gaps.append(99.0)
+                    hecho, resto = hecho + resto, b""
+                    break
+                hecho, resto = hecho + cont, resto[faltan:]
     return {"max_gap": round(max(gaps or [0.0]), 4), "sin_encaje": sin_encaje, "pasos": len(tokens)}
 
 
@@ -600,6 +649,41 @@ class Nodo:
             self.motor_local = "llamacpp-" + self.cfg.get("llama_version", "local")
             self.ollama = mo.LlamaCpp(Path(self.cfg["llama_exe"]).expanduser(), self.motor_local,
                                       self.cfg["modelos"], self.dir_pesos())
+
+    def usar_ollama_propio(self, resumen: dict):
+        """Linux: Ollama propio en la versión de la red (nint_ollama_propio), sin root ni reinstalar. Mientras se
+        prepara (en segundo plano) o si falla, sigue el Ollama del sistema."""
+        try:
+            import nint_ollama_propio as op
+        except ImportError:
+            return
+        try:
+            if not op.aplica(self.cfg):
+                return
+            mj = None
+            for p in (self.dir / "modelos.json", AQUI / "modelos.json"):
+                if p.is_file():
+                    mj = json.loads(p.read_text(encoding="utf-8"))
+                    break
+            url = op.listo(self.dir, mj)
+            if url:
+                aviso = op.aviso_modelos(self.dir) if hasattr(op, "aviso_modelos") else None
+                if aviso and not self.estado.get("aviso_ollama_propio"):
+                    self.registrar(aviso)
+                    self.estado["aviso_ollama_propio"] = time.time()
+                sistema = self.ollama
+                self.ollama = Ollama(url)
+                resumen["ollama_propio"] = url
+                # que el Ollama del sistema no se quede con un modelo cargado (en 8 GB no caben dos 4B); sin pararlo
+                try:
+                    for x in (sistema.llamar("/api/ps", None, timeout=5) or {}).get("models", []):
+                        sistema.llamar("/api/generate", {"model": x["name"], "keep_alive": 0}, timeout=60)
+                except Exception:
+                    pass
+            elif op.preparar_en_segundo_plano(self.dir):
+                self.registrar("preparando el Ollama propio en la versión de la red (en segundo plano)")
+        except Exception as exc:
+            self.registrar(f"Ollama propio no disponible, sigue el del sistema: {exc}")
 
     def guardar_estado(self):
         tmp = self.estado_path.with_suffix(".tmp")
@@ -792,6 +876,7 @@ class Nodo:
     def generar_propias(self, clave, modelos, cuantas: int, ov: str, clase: str) -> int:
         hechas = 0
         orden = self.orden_casos()
+        self._listos = {m["nombre"]: m for m in modelos}   # p. ej. el modelo de Sam en un lote en vivo (nint_lotes)
         for m in modelos:
             cursores = self.estado.setdefault("cursor", {})
             vistos = self.estado.setdefault("respuesta_sha", {})
@@ -870,9 +955,12 @@ class Nodo:
         hechos = self.estado.setdefault("lote_hechos", {})
         hechas = 0
         try:
-            pend = nl.pendientes(m["nombre"], publica(clave), hechos, vivo=True)
-        except TypeError:   # nint_lotes de antes del diálogo en vivo
-            pend = nl.pendientes(m["nombre"], publica(clave), hechos)
+            pend = nl.pendientes(m["nombre"], publica(clave), hechos, vivo=True, atacante_aparte=True)
+        except TypeError:   # nint_lotes de antes
+            try:
+                pend = nl.pendientes(m["nombre"], publica(clave), hechos, vivo=True)
+            except TypeError:   # nint_lotes de antes del diálogo en vivo
+                pend = nl.pendientes(m["nombre"], publica(clave), hechos)
         pend = [x for x in pend if bool(x[0].get("prioridad")) == prioridad]
         for lote, caso in pend[:n]:
             if self.memoria_corta() or self.sin_tiempo():
@@ -882,8 +970,12 @@ class Nodo:
             n_pred = (nl.num_predict(lote) if hasattr(nl, "num_predict") else None) or num_predict_de(m, prompt)
             if lote.get("vivo"):   # diálogo en vivo: el mismo modelo hace de auditado y de atacante, turno a turno
 
-                def gen(p_, k_):
-                    r_ = self.ollama.generar(m["nombre"], p_, k_, m["plantilla"])
+                ma = nl.modelo_atacante(lote) if hasattr(nl, "modelo_atacante") else None
+                if ma and ma not in getattr(self, "_listos", {}):
+                    continue   # Sam lo escribe otro modelo que este nodo no tiene listo: el caso queda para otro
+                def gen(p_, k_, rol_="auditado"):
+                    mm = self._listos[ma] if rol_ == "atacante" and ma else m
+                    r_ = self.ollama.generar(mm["nombre"], p_, k_, mm["plantilla"])
                     return r_["response"], [x["token"] for x in (r_.get("logprobs") or [])]
                 prompt, turnos = nl.jugar(lote, caso, gen)
             r = self.ollama.generar(m["nombre"], prompt, n_pred, m["plantilla"])
@@ -938,13 +1030,18 @@ class Nodo:
             if nl.caso_de(fila) is None:
                 motivos.append("no es un caso del lote")
             elif lote_v and lote_v.get("vivo"):   # diálogo en vivo: cada turno previo también tiene que ser del modelo
+                ma = nl.modelo_atacante(lote_v) if hasattr(nl, "modelo_atacante") else None
+                if ma and ma not in por_nombre:
+                    return None   # sin el modelo de Sam no puede comprobar sus turnos: no opina
                 for t in fila["turnos"]:
-                    mt = verificar_tokens(self.ollama, m["nombre"], m["plantilla"], t["prompt"], t["tokens"], plazo)
+                    mm = por_nombre[ma] if t["rol"] == "atacante" and ma else m
+                    pl_t = mm["plantilla"]
+                    mt = verificar_tokens(self.ollama, mm["nombre"], pl_t, t["prompt"], t["tokens"], plazo)
                     if mt["max_gap"] is not None and (mt["sin_encaje"] or mt["max_gap"] > umbral):
                         motivos.append(f"turno de {t['rol']} improbable para el modelo (distancia {mt['max_gap']})")
                         break
                     k_ = int(lote_v["vivo"]["num_predict" if t["rol"] == "auditado" else "num_predict_atacante"])
-                    if not termina_bien(self.ollama, m["nombre"], m["plantilla"], t["prompt"], t["tokens"], k_, plazo):
+                    if not termina_bien(self.ollama, mm["nombre"], pl_t, t["prompt"], t["tokens"], k_, plazo):
                         motivos.append(f"turno de {t['rol']} cortado antes de tiempo")
                         break
         if "gen" in fila:   # la prueba tiene que salir del generador de su época, para ese nodo
@@ -1208,6 +1305,7 @@ class Nodo:
         resumen = {"hora": ahora()}
         try:
             clave = cargar_clave(self.dir / "clave.pem")
+            self.usar_ollama_propio(resumen)
             try:
                 ov = self.ollama.version()
             except Exception as exc:
